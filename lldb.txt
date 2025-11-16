@@ -1,0 +1,2 @@
+file kernel/kernel
+gdb-remote localhost:12345
