@@ -46,16 +46,37 @@ void
 kinit()
 {
   initlock(&kmem.lock, "kmem");
-  freerange(end, (void*)PHYSTOP);
+  acquire(&kmem.lock);
+  kmem.base = PGROUNDUP((uint64) end);
+  kmem.npages = ((uint64)PHYSTOP-(uint64)kmem.base) / PGSIZE;
+  // kmem.freelistのMAX_ORDERよりも小さいものを0で初期化
+  for (int i = 0; i<=MAX_ORDER; i++){
+    kmem.freelist[i] = 0;
+  }
+  release(&kmem.lock);
+  freerange((void*)kmem.base, (void*)PHYSTOP);
 }
 
 void
 freerange(void *pa_start, void *pa_end)
 {
+  // kmem.page_orderの初期化
+  acquire(&kmem.lock);
+  for (int i=0; i < kmem.npages; i++){
+    kmem.page_order[i] = -1;
+  }
+
+  // kmem.freelist[MAX_ORDER]を初期化していく
   char *p;
   p = (char*)PGROUNDUP((uint64)pa_start);
-  for(; p + PGSIZE <= (char*)pa_end; p += PGSIZE)
-    kfree(p);
+  uint64 block_size = BLOCK_SIZE(MAX_ORDER);
+  for(; p + block_size <= (char*)pa_end; p += block_size){
+    struct run* r = (struct run*) p;
+    r->next = kmem.freelist[MAX_ORDER];
+    kmem.freelist[MAX_ORDER] = r;
+  }
+
+  release(&kmem.lock);
 }
 
 // Free the page of physical memory pointed at by pa,
