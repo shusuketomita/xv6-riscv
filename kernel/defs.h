@@ -61,6 +61,7 @@ void            ramdiskrw(struct buf*);
 
 // kalloc.c
 void*           kalloc(void);
+void*           kalloc_order(int order);
 void            kfree(void *);
 void            kinit(void);
 

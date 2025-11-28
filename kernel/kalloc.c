@@ -160,7 +160,7 @@ kfree(void *pa)
 // Returns a pointer that the kernel can use.
 // Returns 0 if the memory cannot be allocated.
 void *
-kalloc(int order)
+kalloc_order(int order)
 {
   if (order < MIN_ORDER || order > MAX_ORDER){
      panic("invalid order for page allocation");
@@ -209,6 +209,12 @@ kalloc(int order)
     memset((char*)r, 0, PGSIZE<<order); // fill with junk
     return (void*)r;    
   }
+}
+
+void *
+kalloc(void)
+{
+  return kalloc_order(MIN_ORDER); // = 4KiB
 }
 
 // order サイズのブロックの buddy のアドレスを計算する
