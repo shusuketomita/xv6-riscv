@@ -65,101 +65,73 @@ freerange(void *pa_start, void *pa_end)
 void
 kfree(void *pa)
 {
-  struct run *r;
-
-  if(((uint64)pa % PGSIZE) != 0 || (char*)pa < end || (uint64)pa >= PHYSTOP)
+  // paがおかしな値ではないかを確認する
+  uint64 pa64 = (uint64) pa;
+  if((pa64 % PGSIZE) != 0 || (char*)pa < end || (uint64)pa >= PHYSTOP)
     panic("kfree");
 
   acquire(&kmem.lock);
   
-  // 返却されてきたpaが、どのサイズのページとしてkallocされたかを調べる.
-  // 安全のためページの中身を全て無効な値で埋める.
+  // 最小のページサイズ4KiBでカウントした際のページ番号を計算する
   int page_number = (((uint64)pa-kmem.base)>>PGSHIFT);
+  // ページ番号から、そのページをどのorderで前回kallocしたかを求める
   int order = kmem.page_order[page_number];
+  // 求めたorderが変な値ではないか確認する
   if(order==-1 || order < MIN_ORDER || order > MAX_ORDER){
-    panic("memory management system is not working properly.");
+    panic("kfree");
   }
-  kmem.page_order[page_number] = -1; // 念のため初期値を代入しておく.
+  // page_numberは今kfreeされて返却されてきたのでpage_orderは初期化しておく
+  kmem.page_order[page_number] = -1; 
+  // 返却されたメモリを初期化しておく
   memset(pa, 1, PGSIZE<<order);
 
-  // find the buddy for pa with current order
-  uint64 buddy = buddy_addr((uint64)pa, order);
-  struct run* tmp = kmem.freelist[order];
-  struct run** head = &kmem.freelist[order];
+  // 常にページの先頭アドレスを示す変数を作る。pa64で初期化。
+  uint64 addr = pa64;
 
-  // paが返った時に行う基本的な処理はpaで行ったが、これ以降はpaは使わない。
-  // rにpaを代入し、rを使用する。
-  r = (struct run*)pa;
-  while(order <= MAX_ORDER){
+  while(order < MAX_ORDER){
 
-  // kmem.freelistの一番最後が0であることを前提にしている。
-  // このwhileは今のorderでのpaのバディを探すコード。
-  // 今のorderでのバディがいるかいないかわからない。
-  while(tmp!=0){
-    if((uint64)tmp==buddy){
-      // buudyが見つかったので、一旦このバディを連結リストから除く。連結リストの繋ぎかえが必要
+    // buddyのアドレスを算出し、kmem が管理していない範囲の buddy ならマージ終了
+    uint64 buddy = buddy_addr(addr, order);
+    if (buddy < kmem.base ||
+        buddy >= kmem.base + ((uint64)kmem.npages << PGSHIFT)) {
+      break;
+    }
 
-      // buddyが連結リストの先頭で発見される場合とそれ以外で処理を分ける必要がある
-      if((*head)!=kmem.freelist[order]){
-        // buddyは連結リストの先頭以外で発見
-        (*head)->next = tmp->next; 
-        break;
-      }else{
-        // buddyは連結リストの先頭にいる
-        // 先頭からbuddyを除く
-        kmem.freelist[order] = tmp->next;
+    struct run** pp = &kmem.freelist[order];
+    struct run* p = *pp;
+
+    // orderのkmem.freelist[order]を探索しにいく。
+    // pが今buudyを指していない場合には、ループの中に入って更新する
+    while(p!=0){
+      // pがbuddyでない場合には、while loopの次に進む。
+      if((uint64)p != buddy){
+        pp = &p->next;
+        p = p->next;
       }
-      
-      
-    }else{
-      // tmpを一つ進める（kmem.freelist[order]の次を探す）
-      struct run* tmp_next = tmp->next;
-      *head = tmp;
-      tmp = tmp_next;
+      // pがbuddyの場合には、while loopから抜ける。
+      break;
     }
-  }
 
-  // バディが見つかっていれば、tmpに0以外の値（アドレス）が代入される。
-  // 見つかっていないとリストの一番最後まで進みtmp = 0で更新されてからwhileを抜けてくるので、tmp = 0.
-  // バディがいなかった場合（tmp=0） -> paをkmem.freelist[order]に登録
-  if(!tmp){
-    struct run* tmp2 = (struct run*) r;
-    tmp2->next = kmem.freelist[order];
-    kmem.freelist[order] = tmp2;
-    // 登録まで完了したので、ループから抜ける
-    break;
-  }
-
-  // バディがいた場合 -> orderを１つ挙げてもう一段階上のbuddyを探す。
-
-  // バディがいるもののorderがすでに最大になっている場合には、rとバディで値が小さい方を最大のorderのfreelistへ登録
-  if(order==MAX_ORDER){
-    if((uint64)r > buddy){
-      // buddyが下位側のアドレスなのでbuddyを登録
-      struct run* tmp2 = kmem.freelist[order]->next;
-      kmem.freelist[order] = (struct run*) buddy;
-      ((struct run*) buddy)->next = tmp2;
-    }else{
-      // r（freeされたpa）が下位側なので、rを登録
-      struct run* tmp2 = kmem.freelist[order]->next;
-      kmem.freelist[order] = r;
-      r->next = tmp2;
+    // pが0の場合にはbuddyがいないので、orderをこれ以上大きくしてbuddyを探す必要はない。
+    if(p==0){
+      break;
     }
-    break;
-  }
 
-  // バディがいて、かつorderが最大に達していない場合には、さらに上を検索することになる
-  // 外側のwhileをもう一周する。
-  // struct run* r = (struct run*) paで初期されているが、buddyがいた場合にはrとbuddyでアドレスが小さい方でrを更新してから
-  // 次のループへ移動する必要がある。
-  if ((uint64)r > buddy)
-    r = (struct run*) buddy;
+    // pが0でないので、buddyがいるということなので、次のloopに進む。
+    // addrは常にページの先頭アドレス。addrとbuddyを合体させて１つのページにするので、addrとbuddyでアドレスを比較して値が小さい方をaddrとする。
+    if(addr > buddy){
+      addr = buddy;
+    }
+    order++;
+  }  
+  
+  // while loopが最後まで回った場合でも、途中でbreakした場合でも各変数の状態は次のとおり。
+  // orderは追加すべきページのorder, addrは追加すべきページのアドレス
+  struct run* r = (struct run*) addr;
+  r->next = kmem.freelist[order];
+  kmem.freelist[order] = r;
 
-  order++;
-  uint64 buddy = buddy_addr((uint64)r, order); // 更新した後のrに対するbuddyを再度計算
-  tmp = kmem.freelist[order]; // tmpも次のkmem.freelist[order]へと更新
-  head = &kmem.freelist[order];
-}
+  
   // kmemを解放して終了
   release(&kmem.lock);
 }
