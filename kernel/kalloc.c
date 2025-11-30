@@ -42,6 +42,15 @@ struct {
   uint64 page_order[MAX_PAGES];
 } kmem;
 
+// order サイズのブロックの buddy のアドレスを計算する
+// addr はブロック先頭物理アドレス
+static inline uint64
+buddy_addr(uint64 addr, int order)
+{
+  uint64 block_size = PGSIZE << order;
+  return addr ^ block_size;
+}
+
 void
 kinit()
 {
@@ -217,11 +226,3 @@ kalloc(void)
   return kalloc_order(MIN_ORDER); // = 4KiB
 }
 
-// order サイズのブロックの buddy のアドレスを計算する
-// addr はブロック先頭物理アドレス
-static inline uint64
-buddy_addr(uint64 addr, int order)
-{
-  uint64 block_size = PGSIZE << order;
-  return addr ^ block_size;
-}

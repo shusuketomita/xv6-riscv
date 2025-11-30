@@ -65,6 +65,7 @@ void*           kalloc_order(int order);
 void            kfree(void *);
 void            kinit(void);
 
+
 // log.c
 void            initlog(int, struct superblock*);
 void            log_write(struct buf*);
@@ -174,6 +175,10 @@ uint64          walkaddr(pagetable_t, uint64);
 int             copyout(pagetable_t, uint64, char *, uint64);
 int             copyin(pagetable_t, char *, uint64, uint64);
 int             copyinstr(pagetable_t, char *, uint64, uint64);
+
+void            kvmmap_super_2M(pagetable_t kpgtbl, uint64 va, uint64 pa, uint64 sz, int perm);
+int             mappages_super_2M(pagetable_t pagetable, uint64 va, uint64 size, uint64 pa, int perm);
+pte_t *         walk_super_2M(pagetable_t pagetable, uint64 va, int alloc);
 
 // plic.c
 void            plicinit(void);

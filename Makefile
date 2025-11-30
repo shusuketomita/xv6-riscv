@@ -81,7 +81,7 @@ CFLAGS += -fno-pie -nopie
 endif
 
 # max-page-size is not related to the depth of the paging.
-LDFLAGS = -z max-page-size=4*1024
+LDFLAGS = -z max-page-size=4096
 
 $K/kernel: $(OBJS) $K/kernel.ld $U/initcode
 	$(LD) $(LDFLAGS) -T $K/kernel.ld -o $K/kernel $(OBJS) 
