@@ -352,6 +352,7 @@ typedef uint64 *pagetable_t; // 512 PTEs
 #endif // __ASSEMBLER__
 
 #define PGSIZE 4096 // bytes per page
+#define SUPERPAGE_SIZE (1ULL << 21)  // 2MiB
 #define PGSHIFT 12  // bits of offset within a page
 #define MAX_PAGES ((PHYSTOP - KERNBASE) / PGSIZE) // maximum page number 
 

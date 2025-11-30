@@ -5,6 +5,7 @@
 #include "riscv.h"
 #include "defs.h"
 #include "fs.h"
+#include "kalloc.h"
 
 /*
  * the kernel's page table.
@@ -15,7 +16,19 @@ extern char etext[];  // kernel.ld sets this to end of kernel code.
 
 extern char trampoline[]; // trampoline.S
 
-// Make a direct-map page table for the kernel.
+// roundup and rounddown are both helper function for mapping several kernel memmory as superpage.
+static inline uint64
+roundup(uint64 x, uint64 align)
+{
+  return (x + align - 1) & ~(align - 1);
+}
+
+static inline uint64
+rounddown(uint64 x, uint64 align)
+{
+  return x & ~(align - 1);
+}
+
 pagetable_t
 kvmmake(void)
 {
@@ -33,21 +46,54 @@ kvmmake(void)
   // PLIC
   kvmmap(kpgtbl, PLIC, PLIC, 0x4000000, PTE_R | PTE_W);
 
-  // map kernel text executable and read-only.
-  kvmmap(kpgtbl, KERNBASE, KERNBASE, (uint64)etext-KERNBASE, PTE_R | PTE_X);
+  // 1) kernel text: KERNBASE〜etext は従来どおり 4KiB ページで貼る
+  // ここはsuperpage実装前のxv6と貼り方は同じ
+  uint64 text_start = KERNBASE; // KERNBASE = 0x8000_000
+  uint64 text_end   = (uint64)etext; // (uint64)etextはカーネル自身のtext領域の終了地点
 
-  // map kernel data and the physical RAM we'll make use of.
-  kvmmap(kpgtbl, (uint64)etext, (uint64)etext, PHYSTOP-(uint64)etext, PTE_R | PTE_W);
+  kvmmap(kpgtbl, text_start, text_start,
+         text_end - text_start, PTE_R | PTE_X);
 
-  // map the trampoline for trap entry/exit to
-  // the highest virtual address in the kernel.
-  kvmmap(kpgtbl, TRAMPOLINE, (uint64)trampoline, PGSIZE, PTE_R | PTE_X);
+  
+  // 2) kernel data + RAM: etext〜PHYSTOP を[4KiB 部] + [2MiB 部] + [4KiB 部] に分割
+  uint64 data_start = text_end;
+  uint64 data_end   = PHYSTOP;
 
-  // allocate and map a kernel stack for each process.
+  // 2a. 先頭：2MiB 境界に切り上げるまでの部分を 4KiB で貼る
+  // data_startが必ずしもSUPERPAGE_SIZEにアラインされている保証がないので、data_start以降で最初にアラインされたアドレスを
+  // super_startとして返す
+  uint64 super_start = roundup(data_start, SUPERPAGE_SIZE);
+  // data_startからsuper_startまでは4KiBサイズでマップする
+  if (super_start > data_start) {
+    kvmmap(kpgtbl, data_start, data_start,
+           super_start - data_start, PTE_R | PTE_W);
+  }
+
+  // 2b. 中央： [super_start, super_end) を 2MiB superpage で貼る
+  // PHYSTOPが、SUPERPAGE_SIZEにアラインされている保証がないので、PHYSTOPに直近でアラインされたアドレスをsuper_endとして返す
+  // super_startからsuper_endは2MiBでマッピングする
+  uint64 super_end = rounddown(data_end, SUPERPAGE_SIZE);
+  if (super_end > super_start) {
+    kvmmap_super_2M(kpgtbl, super_start, super_start,
+                    super_end - super_start, PTE_R | PTE_W);
+  }
+
+  // 2c. 末尾：余りを 4KiB で貼る
+  if (data_end > super_end) {
+    kvmmap(kpgtbl, super_end, super_end,
+           data_end - super_end, PTE_R | PTE_W);
+  }
+
+  // trampoline
+  kvmmap(kpgtbl, TRAMPOLINE, (uint64)trampoline,
+         PGSIZE, PTE_R | PTE_X);
+
+  // kernel stacks
   proc_mapstacks(kpgtbl);
   
   return kpgtbl;
 }
+
 
 // Initialize the one kernel_pagetable
 void
@@ -135,6 +181,17 @@ kvmmap(pagetable_t kpgtbl, uint64 va, uint64 pa, uint64 sz, int perm)
     panic("kvmmap");
 }
 
+// add a mapping to the kernel page table.
+// only used when booting.
+// does not flush TLB or enable paging.
+void
+kvmmap_super_2M(pagetable_t kpgtbl, uint64 va, uint64 pa, uint64 sz, int perm)
+{
+  if(mappages_super_2M(kpgtbl, va, sz, pa, perm) != 0)
+    panic("kvmmap_super_2M");
+}
+
+
 // Create PTEs for virtual addresses starting at va that refer to
 // physical addresses starting at pa.
 // va and size MUST be page-aligned.
@@ -171,42 +228,86 @@ mappages(pagetable_t pagetable, uint64 va, uint64 size, uint64 pa, int perm)
   return 0;
 }
 
-// Create PTEs for virtual addresses starting at va that refer to
-// physical addresses starting at pa.
-// va and size MUST be page-aligned.
-// Returns 0 on success, -1 if walk() couldn't
-// allocate a needed page-table page.
+// 1. Create PTEs for virtual addresses starting at va that refer to physical addresses starting at pa.
+// 2. va and size MUST be page-aligned.
+// 3. Returns 0 on success, -1 if walk() couldn't allocate a needed page-table page.
 int
-mappages_super(pagetable_t pagetable, uint64 va, uint64 size, uint64 pa, int perm)
+mappages_super_2M(pagetable_t pagetable, uint64 va, uint64 size, uint64 pa, int perm)
 {
   uint64 a, last;
   pte_t *pte;
 
-  if((va % PGSIZE) != 0)
-    panic("mappages: va not aligned");
+  if((va % SUPERPAGE_SIZE) != 0)
+    panic("mappages: va not aligned to the superpage");
 
-  if((size % PGSIZE) != 0)
+  if((size % SUPERPAGE_SIZE) != 0)
     panic("mappages: size not aligned");
 
   if(size == 0)
     panic("mappages: size");
   
   a = va;
-  last = va + size - PGSIZE;
+  last = va + size - SUPERPAGE_SIZE;
   for(;;){
-    if((pte = walk(pagetable, a, 1)) == 0)
+    // このpteがaをpaにマップする時の最後のpte
+    // このpteにpaのアドレスに基づく設定を行う
+    if((pte = walk_super_2M(pagetable, a, 1)) == 0)
       return -1;
     if(*pte & PTE_V)
       panic("mappages: remap");
+    // ここでpteを設定
     *pte = PA2PTE(pa) | perm | PTE_V;
     if(a == last)
       break;
-    a += PGSIZE;
-    pa += PGSIZE;
+    
+    // これって結局vaとpaは連続的に対応する
+    // ただし通常のユーザープログラムの場合には、実行時ランタイムごとに確保されるpaが異なるので、
+    // 対応関係はランダムになる。（vaに対しスタートでマッチするpaがランダム）  
+    a += SUPERPAGE_SIZE;
+    pa += SUPERPAGE_SIZE;
   }
   return 0;
 }
 
+// Return the address of the PTE in page table pagetable
+// that corresponds to virtual address va.  If alloc!=0,
+// create any required page-table pages.
+//
+// The risc-v Sv39 scheme has three levels of page-table
+// pages. A page-table page contains 512 64-bit PTEs.
+// A 64-bit virtual address is split into five fields:
+//   39..63 -- must be zero.
+//   30..38 -- 9 bits of level-2 index.
+//   21..29 -- 9 bits of level-1 index.
+//   0...20 -- 21 bits of byte offset within the page.
+pte_t *
+walk_super_2M(pagetable_t pagetable, uint64 va, int alloc)
+{
+  if(va >= MAXVA)
+    panic("walk");
+
+  for(int level = 2; level > 1; level--) {
+    // pagetable(=kpgtbl)の特定のエントリのアドレスを&で取得しpte変数に格納する
+    pte_t *pte = &pagetable[PX(level, va)];
+    // pteが既に有効な場合には、さらに下の階層のpteアドレスは取得してあり、pteは既に設定されているので、
+    // 次のpagetableへのアドレスを読み出して取得する。
+    if(*pte & PTE_V) {
+      pagetable = (pagetable_t)PTE2PA(*pte);
+    } else {
+      // pteが有効ではなかった場合で、allocが１（pteがなかった場合に確保する）かつ次のpteを確保することができた場合は、ifの中を実行
+      // ifの条件判定の中で下の階層のpteのアドレス（pagetable）は取得できているので、tableの中を0クリア
+      // １行目の処理で設定したpteに、初期化したpagetableのアドレスを設定する。
+      if(!alloc || (pagetable = (pde_t*)kalloc()) == 0)
+        return 0;
+      memset(pagetable, 0, PGSIZE);
+      *pte = PA2PTE(pagetable) | PTE_V;
+    }
+  }
+  // 結局返すのは、最下層のレベルのpte配列の中の具体的な１つのpteへのアドレス
+  // PX(1, va)がインデックス
+  // pteの中身はこの時点では設定されていない
+  return &pagetable[PX(1, va)];
+}
 
 // Remove npages of mappings starting from va. va must be
 // page-aligned. The mappings must exist.
