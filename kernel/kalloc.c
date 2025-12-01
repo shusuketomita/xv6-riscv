@@ -130,28 +130,25 @@ kfree(void *pa)
     struct run** pp = &kmem.freelist[order];
     struct run* p = *pp;
 
-    // orderのkmem.freelist[order]を探索しにいく。
-    // pが今buudyを指していない場合には、ループの中に入って更新する
-    while(p!=0){
-      // pがbuddyでない場合には、while loopの次に進む。
-      if((uint64)p != buddy){
-        pp = &p->next;
-        p = p->next;
+    // freelist[order] から buddy を探す
+    while (p != 0) {
+      if ((uint64)p == buddy) {
+        // 見つかったのでリストから外す
+        *pp = p->next;
+        break;
       }
-      // pがbuddyの場合には、while loopから抜ける。
+      pp = &p->next;
+      p  = p->next;
+    }
+
+    // 見つからなければマージ終了
+    if (p == 0) {
       break;
     }
 
-    // pが0の場合にはbuddyがいないので、orderをこれ以上大きくしてbuddyを探す必要はない。
-    if(p==0){
-      break;
-    }
-
-    // pが0でないので、buddyがいるということなので、次のloopに進む。
-    // addrは常にページの先頭アドレス。addrとbuddyを合体させて１つのページにするので、addrとbuddyでアドレスを比較して値が小さい方をaddrとする。
-    if(addr > buddy){
+    // 見つかったので addr と buddy をマージ
+    if (addr > buddy)
       addr = buddy;
-    }
     order++;
   }  
   

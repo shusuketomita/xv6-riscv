@@ -102,6 +102,53 @@ kvminit(void)
   kernel_pagetable = kvmmake();
 }
 
+// カーネル空間のマッピングをざっと表示するデバッグ用関数。
+// KERNBASE〜PHYSTOP の範囲を走査して、
+// 2MiB superpage か 4KiB page かを表示する。
+void
+dump_kmaps(void)
+{
+  uint64 va = KERNBASE;
+
+  printf("==== kernel mappings (KERNBASE..PHYSTOP) ====\n");
+  printf("KERNBASE = 0x%p, etext = 0x%p, PHYSTOP = 0x%p\n",
+       (void*)KERNBASE, (void*)etext, (void*)PHYSTOP);
+
+  while (va < PHYSTOP) {
+    // まず「ここから 2MiB superpage で貼れているか？」を確認
+    pte_t *pte2 = 0;
+
+    // SUPERPAGE_SIZE にアラインされているところだけ 2MiB を候補とする
+    if ((va % SUPERPAGE_SIZE) == 0) {
+      pte2 = walk_super_2M(kernel_pagetable, va, 0);
+    }
+
+    if (pte2 && (*pte2 & PTE_V) && (*pte2 & (PTE_R|PTE_W|PTE_X))) {
+      // level-1 leaf PTE → 2MiB superpage
+      uint64 pa = PTE2PA(*pte2);
+      printf("SUPER 2M: va [0x%p - 0x%p] -> pa 0x%p flags 0x%lx\n",
+             (void*)va,
+             (void*)(va + SUPERPAGE_SIZE - 1),
+             (void*)pa,
+             PTE_FLAGS(*pte2));
+      va += SUPERPAGE_SIZE;
+    } else {
+      // 4KiB ページとして確認
+      pte_t *pte0 = walk(kernel_pagetable, va, 0);
+      if (pte0 && (*pte0 & PTE_V)) {
+        uint64 pa = PTE2PA(*pte0);
+        printf("   4K: va 0x%p -> pa 0x%p flags 0x%lx\n",
+               (void*)va, (void*)pa, PTE_FLAGS(*pte0));
+      } else {
+        printf("UNMAP: va 0x%p\n", (void*)va);
+      }
+      va += PGSIZE;
+    }
+  }
+
+  printf("==== end of kernel mappings ====\n");
+}
+
 // Switch h/w page table register to the kernel's page table,
 // and enable paging.
 void
@@ -114,6 +161,12 @@ kvminithart()
 
   // flush stale entries from the TLB.
   sfence_vma();
+
+  // デバッグ用: hart 0 で一度だけマッピングを表示
+  if (cpuid() == 0) {
+    dump_kmaps();
+  }
+
 }
 
 // Return the address of the PTE in page table pagetable
@@ -238,13 +291,13 @@ mappages_super_2M(pagetable_t pagetable, uint64 va, uint64 size, uint64 pa, int 
   pte_t *pte;
 
   if((va % SUPERPAGE_SIZE) != 0)
-    panic("mappages: va not aligned to the superpage");
+    panic("mappages_super_2M: va not aligned to the superpage");
 
   if((size % SUPERPAGE_SIZE) != 0)
-    panic("mappages: size not aligned");
+    panic("mappages_super_2M: size not aligned");
 
   if(size == 0)
-    panic("mappages: size");
+    panic("mappages_super_2M: size");
   
   a = va;
   last = va + size - SUPERPAGE_SIZE;
@@ -254,7 +307,7 @@ mappages_super_2M(pagetable_t pagetable, uint64 va, uint64 size, uint64 pa, int 
     if((pte = walk_super_2M(pagetable, a, 1)) == 0)
       return -1;
     if(*pte & PTE_V)
-      panic("mappages: remap");
+      panic("mappages_super_2M: remap");
     // ここでpteを設定
     *pte = PA2PTE(pa) | perm | PTE_V;
     if(a == last)

@@ -30,12 +30,13 @@ main(void)
       printf("init: fork failed\n");
       exit(1);
     }
+     printf("tst");
     if(pid == 0){
       exec("sh", argv);
       printf("init: exec sh failed\n");
       exit(1);
     }
-
+    printf("tst");
     for(;;){
       // this call to wait() returns if the shell exits,
       // or if a parentless process exits.
