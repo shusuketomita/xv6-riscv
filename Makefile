@@ -1,3 +1,12 @@
+## kernel用でツールの選択設定を行い
+## kernelを作成する時にはそのツールで実行するように設定する
+
+## userプログラムを作成する時には別途ツールの選択を行い
+## userプログラムを作成する時にはそのツールで実行する
+## Kernel_~, USER_~みたいな感じ
+
+
+#########################====KERNELのツール設定======########################
 K=kernel
 U=user
 
@@ -30,11 +39,7 @@ OBJS = \
   $K/plic.o \
   $K/virtio_disk.o
 
-# riscv64-unknown-elf- or riscv64-linux-gnu-
-# perhaps in /opt/riscv/bin
-#TOOLPREFIX = 
 
-# Try to infer the correct TOOLPREFIX if not set
 ifndef TOOLPREFIX
 TOOLPREFIX := $(shell if riscv64-unknown-elf-objdump -i 2>&1 | grep 'elf64-big' >/dev/null 2>&1; \
 	then echo 'riscv64-unknown-elf-'; \
@@ -80,8 +85,40 @@ ifneq ($(shell $(CC) -dumpspecs 2>/dev/null | grep -e '[^f]nopie'),)
 CFLAGS += -fno-pie -nopie
 endif
 
-# max-page-size is not related to the depth of the paging.
 LDFLAGS = -z max-page-size=4096
+
+
+#########################====USERのツール設定======########################
+USER_TOOLPREFIX = riscv64-linux-gnu-
+
+
+USER_CC = $(USER_TOOLPREFIX)gcc
+USER_AS = $(USER_TOOLPREFIX)gas
+USER_LD = $(USER_TOOLPREFIX)ld
+USER_OBJCOPY = $(USER_TOOLPREFIX)objcopy
+USER_OBJDUMP = $(USER_TOOLPREFIX)objdump
+
+USER_CFLAGS = -Wall -Werror -O -fno-omit-frame-pointer -ggdb -gdwarf-2
+USER_CFLAGS += -MD
+USER_CFLAGS += -mcmodel=medany
+USER_CFLAGS += -fno-common -nostdlib
+USER_CFLAGS += -fno-builtin-strncpy -fno-builtin-strncmp -fno-builtin-strlen -fno-builtin-memset
+USER_CFLAGS += -fno-builtin-memmove -fno-builtin-memcmp -fno-builtin-log -fno-builtin-bzero
+USER_CFLAGS += -fno-builtin-strchr -fno-builtin-exit -fno-builtin-malloc -fno-builtin-putc
+USER_CFLAGS += -fno-builtin-free
+USER_CFLAGS += -fno-builtin-memcpy -Wno-main
+USER_CFLAGS += -fno-builtin-printf -fno-builtin-fprintf -fno-builtin-vprintf
+USER_CFLAGS += -I.
+USER_CFLAGS += $(shell $(USER_CC) -fno-stack-protector -E -x c /dev/null >/dev/null 2>&1 && echo -fno-stack-protector)
+USER_CFLAGS += -fpie
+
+
+# max-page-size is not related to the depth of the paging.
+USER_LDFLAGS = -z max-page-size=4096
+USER_LDFLAGS += -pie
+
+
+#########################====KERNELのビルド設定=========########################
 
 $K/kernel: $(OBJS) $K/kernel.ld $U/initcode
 	$(LD) $(LDFLAGS) -T $K/kernel.ld -o $K/kernel $(OBJS) 
@@ -97,24 +134,26 @@ $U/initcode: $U/initcode.S
 tags: $(OBJS) _init
 	etags *.S *.c
 
+#########################====USER PROGRAMとファイルシステムのビルド設定=========########################
 ULIB = $U/ulib.o $U/usys.o $U/printf.o $U/umalloc.o
 
+
 _%: %.o $(ULIB)
-	$(LD) $(LDFLAGS) -T $U/user.ld -o $@ $^
-	$(OBJDUMP) -S $@ > $*.asm
-	$(OBJDUMP) -t $@ | sed '1,/SYMBOL TABLE/d; s/ .* / /; /^$$/d' > $*.sym
+	$(USER_LD) $(USER_LDFLAGS) -T $U/user.ld -o $@ $^
+	$(USER_OBJDUMP) -S $@ > $*.asm
+	$(USER_OBJDUMP) -t $@ | sed '1,/SYMBOL TABLE/d; s/ .* / /; /^$$/d' > $*.sym
 
 $U/usys.S : $U/usys.pl
 	perl $U/usys.pl > $U/usys.S
 
 $U/usys.o : $U/usys.S
-	$(CC) $(CFLAGS) -c -o $U/usys.o $U/usys.S
+	$(USER_CC) $(USER_CFLAGS) -c -o $U/usys.o $U/usys.S
 
-$U/_forktest: $U/forktest.o $(ULIB)
-	# forktest has less library code linked in - needs to be small
-	# in order to be able to max out the proc table.
-	$(LD) $(LDFLAGS) -N -e main -Ttext 0 -o $U/_forktest $U/forktest.o $U/ulib.o $U/usys.o
-	$(OBJDUMP) -S $U/_forktest > $U/forktest.asm
+# $U/_forktest: $U/forktest.o $(ULIB)
+# 	# forktest has less library code linked in - needs to be small
+# 	# in order to be able to max out the proc table.
+# 	$(USER_LD) $(USER_LDFLAGS) -N -e main -Ttext 0 -o $U/_forktest $U/forktest.o $U/ulib.o $U/usys.o
+# 	$(USER_OBJDUMP) -S $U/_forktest > $U/forktest.asm
 
 mkfs/mkfs: mkfs/mkfs.c $K/fs.h $K/param.h
 	gcc -Werror -Wall -I. -o mkfs/mkfs mkfs/mkfs.c
@@ -147,6 +186,9 @@ fs.img: mkfs/mkfs README $(UPROGS)
 	mkfs/mkfs fs.img README $(UPROGS)
 
 -include kernel/*.d user/*.d
+
+#########################======cleanの設定=======########################
+
 
 clean: 
 	rm -f *.tex *.dvi *.idx *.aux *.log *.ind *.ilg \
