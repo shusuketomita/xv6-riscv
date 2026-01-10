@@ -1,7 +1,7 @@
 #!/bin/bash
 set -xue
 
-make fs.img    # ユーザープログラムを変更したらこれだけでよい
+# make fs.img    # ユーザープログラムを変更したらこれだけでよい
 
 QEMU=qemu-system-riscv64
 KERNEL=kernel/kernel
