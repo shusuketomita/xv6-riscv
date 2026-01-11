@@ -66,31 +66,18 @@ exec(char *path, char **argv)
     // update the largest vaddr
     if(largest_segment_end <  ph.vaddr + ph.memsz){
       largest_segment_end = ph.vaddr + ph.memsz;
-      // Debug Code ; print out to the console the ph.vaddr of the largest segment and its index nunber.
-      printf("loop count %d\n", i);
-      printf("segment_end ; %p\n", (void*)largest_segment_end);
     }
   }
-  
-  printf("Debugcode\n");
 
   // largest_segment_end is the same as the final sz after program load.
-  uint64 future_sz = PGROUNDUP(largest_segment_end); // sz is round up to PGSIZE alignment.
-  printf("Debugcode\n");
-  future_sz += (USERSTACK+1)*PGSIZE; // sz is updated fot stack and stack guard.
-  printf("Debugcode\n");
+  uint64 future_sp = PGROUNDUP(largest_segment_end) + (USERSTACK+1)*PGSIZE;
   
   // get the first entropy
-  uint64 first_entropy_max = PGROUNDDOWN(TRAPFRAME - future_sz);
-  printf("Debugcode\n");
-  uint64 first_entropy = krand4k_lt(first_entropy_max);
-  printf("Debugcode\n");
-
-  // Debug Code
-  printf("future_sz ; %p\n", (void*)future_sz);
-  printf("first_entropy ; %p\n", (void*)first_entropy);
-
-
+  if (future_sp >= TRAPFRAME)
+    goto bad;
+  uint64 entropy_max = PGROUNDDOWN(TRAPFRAME - future_sp);
+  uint64 entropy = krand4k_lt(entropy_max);
+  
    // Page mapping
   // As trampoline and trapframe is the reserved area for all processes, 
   // they are all ready mapped at this point for all processes by allocproc() and proc_pagetable() in proc.c
@@ -108,11 +95,11 @@ exec(char *path, char **argv)
 
     uint64 sz1;
     // the virtual memory is mapped here, not actually loaded.
-    if((sz1 = uvmalloc(pagetable, sz, ph.vaddr + ph.memsz, flags2perm(ph.flags))) == 0)
+    if((sz1 = uvmalloc(pagetable, sz, ph.vaddr + entropy + ph.memsz, flags2perm(ph.flags))) == 0)
       goto bad;
     sz = sz1;
     // loaded here.
-    if(loadseg(pagetable, ph.vaddr, ip, ph.off, ph.filesz) < 0)
+    if(loadseg(pagetable, ph.vaddr+entropy, ip, ph.off, ph.filesz) < 0)
       goto bad;
   }
 
@@ -127,13 +114,11 @@ exec(char *path, char **argv)
   // Make the first inaccessible as a stack guard.
   // Use the rest as the user stack.
   sz = PGROUNDUP(sz);
-  printf("sz ; %p", (void*)sz);
   uint64 sz1;
   if((sz1 = uvmalloc(pagetable, sz, sz + (USERSTACK+1)*PGSIZE, PTE_W)) == 0)
     goto bad;
   sz = sz1;
   uvmclear(pagetable, sz-(USERSTACK+1)*PGSIZE);
-  // sp = sz + first_entropy;
   sp = sz;
   stackbase = sp - USERSTACK*PGSIZE;
 
@@ -174,9 +159,16 @@ exec(char *path, char **argv)
   oldpagetable = p->pagetable;
   p->pagetable = pagetable;
   p->sz = sz;
-  p->trapframe->epc = elf.entry;  // initial program counter = main
+  p->trapframe->epc = elf.entry+entropy;  // initial program counter = main
   p->trapframe->sp = sp; // initial stack pointer
   proc_freepagetable(oldpagetable, oldsz);
+
+  // Debug
+  printf("elf.entry ; %p\n", (void*) elf.entry);
+  printf("entropy ; %p\n", (void*) entropy);
+  printf("p->trapframe->epc ; %p\n", (void*) p->trapframe->epc);  
+  printf("p->trapframe->sp ; %p\n", (void*) p->trapframe->sp);  
+  
 
   return argc; // this ends up in a0, the first argument to main(argc, argv)
 
