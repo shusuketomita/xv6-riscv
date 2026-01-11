@@ -6,6 +6,7 @@
 #include "proc.h"
 #include "defs.h"
 #include "elf.h"
+#include "rand.h"
 
 static int loadseg(pde_t *, uint64, struct inode *, uint, uint);
 
@@ -28,6 +29,7 @@ exec(char *path, char **argv)
   struct elfhdr elf;
   struct inode *ip;
   struct proghdr ph;
+  uint64 largest_segment_end = 0;
   pagetable_t pagetable = 0, oldpagetable;
   struct proc *p = myproc();
 
@@ -49,7 +51,7 @@ exec(char *path, char **argv)
   if((pagetable = proc_pagetable(p)) == 0)
     goto bad;
 
-  // Load program into memory.
+  // find the largest ph.vaddr out of all the segment.
   for(i=0, off=elf.phoff; i<elf.phnum; i++, off+=sizeof(ph)){
     if(readi(ip, 0, (uint64)&ph, off, sizeof(ph)) != sizeof(ph))
       goto bad;
@@ -61,13 +63,59 @@ exec(char *path, char **argv)
       goto bad;
     if(ph.vaddr % PGSIZE != 0)
       goto bad;
+    // update the largest vaddr
+    if(largest_segment_end <  ph.vaddr + ph.memsz){
+      largest_segment_end = ph.vaddr + ph.memsz;
+      // Debug Code ; print out to the console the ph.vaddr of the largest segment and its index nunber.
+      printf("loop count %d\n", i);
+      printf("segment_end ; %p\n", (void*)largest_segment_end);
+    }
+  }
+  
+  printf("Debugcode\n");
+
+  // largest_segment_end is the same as the final sz after program load.
+  uint64 future_sz = PGROUNDUP(largest_segment_end); // sz is round up to PGSIZE alignment.
+  printf("Debugcode\n");
+  future_sz += (USERSTACK+1)*PGSIZE; // sz is updated fot stack and stack guard.
+  printf("Debugcode\n");
+  
+  // get the first entropy
+  uint64 first_entropy_max = PGROUNDDOWN(TRAPFRAME - future_sz);
+  printf("Debugcode\n");
+  uint64 first_entropy = krand4k_lt(first_entropy_max);
+  printf("Debugcode\n");
+
+  // Debug Code
+  printf("future_sz ; %p\n", (void*)future_sz);
+  printf("first_entropy ; %p\n", (void*)first_entropy);
+
+
+   // Page mapping
+  // As trampoline and trapframe is the reserved area for all processes, 
+  // they are all ready mapped at this point for all processes by allocproc() and proc_pagetable() in proc.c
+  for(i=0, off=elf.phoff; i<elf.phnum; i++, off+=sizeof(ph)){
+    if(readi(ip, 0, (uint64)&ph, off, sizeof(ph)) != sizeof(ph))
+      goto bad;
+    if(ph.type != ELF_PROG_LOAD)
+      continue;
+    if(ph.memsz < ph.filesz)
+      goto bad;
+    if(ph.vaddr + ph.memsz < ph.vaddr)
+      goto bad;
+    if(ph.vaddr % PGSIZE != 0)
+      goto bad;
+
     uint64 sz1;
+    // the virtual memory is mapped here, not actually loaded.
     if((sz1 = uvmalloc(pagetable, sz, ph.vaddr + ph.memsz, flags2perm(ph.flags))) == 0)
       goto bad;
     sz = sz1;
+    // loaded here.
     if(loadseg(pagetable, ph.vaddr, ip, ph.off, ph.filesz) < 0)
       goto bad;
   }
+
   iunlockput(ip);
   end_op();
   ip = 0;
@@ -79,11 +127,13 @@ exec(char *path, char **argv)
   // Make the first inaccessible as a stack guard.
   // Use the rest as the user stack.
   sz = PGROUNDUP(sz);
+  printf("sz ; %p", (void*)sz);
   uint64 sz1;
   if((sz1 = uvmalloc(pagetable, sz, sz + (USERSTACK+1)*PGSIZE, PTE_W)) == 0)
     goto bad;
   sz = sz1;
   uvmclear(pagetable, sz-(USERSTACK+1)*PGSIZE);
+  // sp = sz + first_entropy;
   sp = sz;
   stackbase = sp - USERSTACK*PGSIZE;
 
