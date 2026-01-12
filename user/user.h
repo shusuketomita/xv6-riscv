@@ -41,3 +41,7 @@ void *memcpy(void *, const void *, uint);
 // umalloc.c
 void* malloc(uint);
 void free(void*);
+
+int thread_create(int *tid, void (*start)(void*), void *arg);
+void thread_exit(int status);
+int thread_join(int tid, int *status);

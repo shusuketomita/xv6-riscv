@@ -97,9 +97,12 @@ kfree(void *pa)
 {
   // paがおかしな値ではないかを確認する
   uint64 pa64 = (uint64) pa;
-  if((pa64 % PGSIZE) != 0 || (char*)pa < end || (uint64)pa >= PHYSTOP)
+  if((pa64 % PGSIZE) != 0 || (char*)pa < end || (uint64)pa >= PHYSTOP) {
+    uint64 ra = (uint64)__builtin_return_address(0);
+    printf("panic: kfree bad pa=%p ra=%p (pa64=0x%p)\n",
+           pa, (void*)ra, (void*)pa64);
     panic("kfree");
-
+  }
   acquire(&kmem.lock);
   
   // 最小のページサイズ4KiBでカウントした際のページ番号を計算する

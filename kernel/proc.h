@@ -1,3 +1,6 @@
+// proc.h など
+#define MAXTHREAD 16
+
 // Saved registers for kernel context switches.
 struct context {
   uint64 ra;
@@ -81,27 +84,54 @@ struct trapframe {
 
 enum procstate { UNUSED, USED, SLEEPING, RUNNABLE, RUNNING, ZOMBIE };
 
-// Per-process state
-struct proc {
+// kernel/proc.h
+
+// 追加: grpの状態
+enum grpstate {
+  GRP_UNUSED = 0,
+  GRP_ALIVE,
+  GRP_ZOMBIE,
+};
+
+struct pgroup {
   struct spinlock lock;
 
-  // p->lock must be held when using these:
-  enum procstate state;        // Process state
-  void *chan;                  // If non-zero, sleeping on chan
-  int killed;                  // If non-zero, have been killed
-  int xstate;                  // Exit status to be returned to parent's wait
-  int pid;                     // Process ID
+  // process identity / hierarchy
+  char name[16];
+  int pid;
+  struct pgroup *parent;
+  enum grpstate state;
+  int xstate;          // wait() に返す exit status
+  uint16 tfmask;   // bit i = trapframe slot i in use (0..MAXTHREAD-1)
 
-  // wait_lock must be held when using this:
-  struct proc *parent;         // Parent process
+  // shared resources
+  pagetable_t pagetable;
+  uint64 sz;
+  struct file *ofile[NOFILE];
+  struct inode *cwd;
 
-  // these are private to the process, so p->lock need not be held.
-  uint64 kstack;               // Virtual address of kernel stack
-  uint64 sz;                   // Size of process memory (bytes)
-  pagetable_t pagetable;       // User page table
-  struct trapframe *trapframe; // data page for trampoline.S
-  struct context context;      // swtch() here to run process
-  struct file *ofile[NOFILE];  // Open files
-  struct inode *cwd;           // Current directory
-  char name[16];               // Process name (debugging)
+  // thread accounting
+  int nexttid;   // 次に割り当てるtid（pgroup内で一意）
+  int nthreads;        // alive threads (runnable/running/sleeping + maybe zombies depending policy)
+  int refcnt;          // number of procs pointing to this grp (and/or other refs)
+};
+
+struct proc {
+  struct spinlock lock;
+  enum procstate state;
+
+  // thread-private
+  struct trapframe *trapframe;
+  uint64 kstack;
+  struct context context;
+  void *chan;
+  int killed;
+
+  int tid;
+  int tstatus;
+  int joined;
+  uint64 tfva;
+
+  // process-shared
+  struct pgroup *grp;
 };

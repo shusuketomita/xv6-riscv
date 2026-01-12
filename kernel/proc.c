@@ -12,8 +12,16 @@ struct proc proc[NPROC];
 
 struct proc *initproc;
 
-int nextpid = 1;
 struct spinlock pid_lock;
+static int nextpid = 1;
+static struct spinlock join_lock;
+extern struct spinlock join_lock;  // proc.c内で static なら不要
+
+void
+pidinit(void)
+{
+  initlock(&pid_lock, "pid");
+}
 
 extern void forkret(void);
 static void freeproc(struct proc *p);
@@ -43,6 +51,101 @@ proc_mapstacks(pagetable_t kpgtbl)
   }
 }
 
+// kernel/proc.c
+
+#define NGROUP 64   // 好きな上限。NPROCより小さくてもOK
+
+struct {
+  struct spinlock lock;
+  struct pgroup grp[NGROUP];
+} gtable;
+
+void
+gtableinit(void)
+{
+  initlock(&gtable.lock, "gtable");
+  for(int i = 0; i < NGROUP; i++){
+    memset(&gtable.grp[i], 0, sizeof(gtable.grp[i]));
+    initlock(&gtable.grp[i].lock, "pgroup");
+    gtable.grp[i].state = GRP_UNUSED;
+  }
+}
+
+static int
+allocpid(void)
+{
+  int pid;
+  acquire(&pid_lock);
+  pid = nextpid++;
+  release(&pid_lock);
+  return pid;
+}
+
+// 必須: initproc を作る前に呼ぶようにする
+// main.c で procinit() と同様に呼ぶのが簡単
+static struct pgroup*
+allocgrp(void)
+{
+  acquire(&gtable.lock);
+  for(int i = 0; i < NGROUP; i++){
+    if(gtable.grp[i].state == GRP_UNUSED){
+      struct pgroup *g = &gtable.grp[i];
+      // いったん gtable.lock を持ったまま最低限初期化してもOKだが、
+      // 分かりやすくここで全部やる
+      acquire(&g->lock);
+      g->pid = allocpid();       // 内部で gtable.lock を取るなら順序注意。簡単には別関数化推奨。
+      g->parent = 0;
+      g->state = GRP_ALIVE;
+      g->xstate = 0;
+      g->pagetable = 0;
+      g->sz = 0;
+      memset(g->ofile, 0, sizeof(g->ofile));
+      g->cwd = 0;
+      g->nthreads = 0;
+      g->refcnt = 1;
+      release(&g->lock);
+
+      release(&gtable.lock);
+      return g;
+    }
+  }
+  release(&gtable.lock);
+  return 0;
+}
+
+// grp資源（pagetable/ofile/cwd）を解放して GRP_UNUSED に戻す
+static void
+freegrp(struct pgroup *g)
+{
+  // 呼び出し側で「子がZOMBIEで、子のprocが回収済み」を保証する想定
+  acquire(&g->lock);
+
+  if(g->pagetable){
+    proc_freepagetable(g->pagetable, g->sz);
+    g->pagetable = 0;
+  }
+  for(int i = 0; i < NOFILE; i++){
+    if(g->ofile[i]){
+      fileclose(g->ofile[i]);
+      g->ofile[i] = 0;
+    }
+  }
+  if(g->cwd){
+    iput(g->cwd);
+    g->cwd = 0;
+  }
+
+  g->pid = 0;
+  g->parent = 0;
+  g->xstate = 0;
+  g->sz = 0;
+  g->nthreads = 0;
+  g->refcnt = 0;
+  g->state = GRP_UNUSED;
+
+  release(&g->lock);
+}
+
 // initialize the proc table.
 void
 procinit(void)
@@ -56,6 +159,7 @@ procinit(void)
       p->state = UNUSED;
       p->kstack = KSTACK((int) (p - proc));
   }
+  initlock(&join_lock, "join");
 }
 
 // Must be called with interrupts disabled,
@@ -89,18 +193,7 @@ myproc(void)
   return p;
 }
 
-int
-allocpid()
-{
-  int pid;
-  
-  acquire(&pid_lock);
-  pid = nextpid;
-  nextpid = nextpid + 1;
-  release(&pid_lock);
 
-  return pid;
-}
 
 // Look in the process table for an UNUSED proc.
 // If found, initialize state required to run in the kernel,
@@ -122,35 +215,40 @@ allocproc(void)
   return 0;
 
 found:
-  p->pid = allocpid();
+  // ★案2: allocproc では grp を作らない/触らない
+  p->grp = 0;
+
+  // スレッド固有の初期化
+  p->tid = 0;
+  p->tstatus = 0;
+  p->joined = 0;
+
   p->state = USED;
 
   // Allocate a trapframe page.
   if((p->trapframe = (struct trapframe *)kalloc()) == 0){
-    freeproc(p);
+    // freeproc(p) が p->grp を触るなら注意。ここでは最小で戻す。
+    p->state = UNUSED;
     release(&p->lock);
     return 0;
   }
 
-  // An empty user page table.
-  p->pagetable = proc_pagetable(p);
-  if(p->pagetable == 0){
-    freeproc(p);
-    release(&p->lock);
-    return 0;
-  }
+  // ★案2: user pagetable は grp 側で作るので、ここでは作らない
+  // p->grp->pagetable = proc_pagetable(p);  // ←消す
 
-  // Set up new context to start executing at forkret,
-  // which returns to user space.
+  // Set up new context to start executing at forkret
   memset(&p->context, 0, sizeof(p->context));
   p->context.ra = (uint64)forkret;
   p->context.sp = p->kstack + PGSIZE;
 
+  // p->lock は保持したまま返す（元仕様通り）
   return p;
 }
 
 // free a proc structure and the data hanging from it,
 // including user pages.
+// p->lock must be held.
+// free a proc structure and the data hanging from it.
 // p->lock must be held.
 static void
 freeproc(struct proc *p)
@@ -158,16 +256,16 @@ freeproc(struct proc *p)
   if(p->trapframe)
     kfree((void*)p->trapframe);
   p->trapframe = 0;
-  if(p->pagetable)
-    proc_freepagetable(p->pagetable, p->sz);
-  p->pagetable = 0;
-  p->sz = 0;
-  p->pid = 0;
-  p->parent = 0;
-  p->name[0] = 0;
+
+  // ★案2: grpはここで解放しない
+  p->grp = 0;
+
   p->chan = 0;
   p->killed = 0;
-  p->xstate = 0;
+  p->tid = 0;
+  p->tstatus = 0;
+  p->joined = 0;
+
   p->state = UNUSED;
 }
 
@@ -178,24 +276,20 @@ proc_pagetable(struct proc *p)
 {
   pagetable_t pagetable;
 
-  // An empty page table.
   pagetable = uvmcreate();
   if(pagetable == 0)
     return 0;
 
-  // map the trampoline code (for system call return)
-  // at the highest user virtual address.
-  // only the supervisor uses it, on the way
-  // to/from user space, so not PTE_U.
   if(mappages(pagetable, TRAMPOLINE, PGSIZE,
               (uint64)trampoline, PTE_R | PTE_X) < 0){
     uvmfree(pagetable, 0);
     return 0;
   }
 
-  // map the trapframe page just below the trampoline page, for
-  // trampoline.S.
-  if(mappages(pagetable, TRAPFRAME, PGSIZE,
+  // ★初期スレッドは tfva=TRAPFRAME とする（スレッド生成時は別VAを割り当てる）
+  p->tfva = TRAPFRAME;
+
+  if(mappages(pagetable, p->tfva, PGSIZE,
               (uint64)(p->trapframe), PTE_R | PTE_W) < 0){
     uvmunmap(pagetable, TRAMPOLINE, 1, 0);
     uvmfree(pagetable, 0);
@@ -229,208 +323,292 @@ uchar initcode[] = {
 };
 
 // Set up first user process.
+// Set up first user process.
 void
 userinit(void)
 {
   struct proc *p;
 
   p = allocproc();
-  initproc = p;
-  
-  // allocate one user page and copy initcode's instructions
-  // and data into it.
-  uvmfirst(p->pagetable, initcode, sizeof(initcode));
-  p->sz = PGSIZE;
+  if(p == 0)
+    panic("userinit: allocproc");
 
-  // prepare for the very first "return" from kernel to user.
-  p->trapframe->epc = 0;      // user program counter
-  p->trapframe->sp = PGSIZE;  // user stack pointer
+  // grp を作って p に紐付ける
+  struct pgroup *g = allocgrp();
+  if(g == 0)
+    panic("userinit: allocgrp");
 
-  safestrcpy(p->name, "initcode", sizeof(p->name));
-  p->cwd = namei("/");
+  // p->lock は allocproc が保持したまま返す流儀
+  p->grp = g;
 
+  // ユーザページテーブル作成（grp側に持たせる）
+  g->pagetable = proc_pagetable(p);
+  if(g->pagetable == 0)
+    panic("userinit: proc_pagetable");
+
+  // grp初期化（必要最小）
+  acquire(&g->lock);
+  g->sz = 0;
+  g->parent = 0;
+  g->state = GRP_ALIVE;
+  g->xstate = 0;
+  g->nthreads = 1;
+  g->refcnt = 1;
+
+  // ★tid採番（grp内で一意）
+  g->nexttid = 1;        // 次に割り当てるtid
+  g->tfmask |= (1 << 0); // slot0(TRAPFRAME) 使用中
+
+  release(&g->lock);
+
+  // ★最初のスレッドは tid=0（これが重要）
+  p->tid = 0;
+
+  // cwd
+  g->cwd = namei("/");
+
+  // load initcode into the user page table
+  uvmfirst(g->pagetable, initcode, sizeof(initcode));
+  acquire(&g->lock);
+  g->sz = PGSIZE;
+  release(&g->lock);
+
+  // prepare for the first "return" to user space
+  p->trapframe->epc = 0;
+  p->trapframe->sp = PGSIZE;
+
+  // commit
   p->state = RUNNABLE;
+  initproc = p;
 
   release(&p->lock);
 }
 
 // Grow or shrink user memory by n bytes.
-// Return 0 on success, -1 on failure.
 int
 growproc(int n)
 {
   uint64 sz;
   struct proc *p = myproc();
 
-  sz = p->sz;
+  sz = p->grp->sz;
   if(n > 0){
-    if((sz = uvmalloc(p->pagetable, sz, sz + n, PTE_W)) == 0) {
+    if(sz + n > TRAPFRAME)
       return -1;
-    }
+    if((sz = uvmalloc(p->grp->pagetable, sz, sz + n, PTE_W)) == 0)
+      return -1;
   } else if(n < 0){
-    sz = uvmdealloc(p->pagetable, sz, sz + n);
+    sz = uvmdealloc(p->grp->pagetable, sz, sz + n);
   }
-  p->sz = sz;
+  p->grp->sz = sz;
   return 0;
 }
 
-// Create a new process, copying the parent.
-// Sets up child kernel stack to return as if from fork() system call.
 int
 fork(void)
 {
   int i, pid;
-  struct proc *np;
   struct proc *p = myproc();
+  struct pgroup *pg = p->grp;
 
-  // Allocate process.
-  if((np = allocproc()) == 0){
+  // 子grpを作る
+  struct pgroup *cg = allocgrp();
+  if(cg == 0)
+    return -1;
+
+  // 子スレッド（proc）を1本作る
+  struct proc *np = allocproc();
+  if(np == 0){
+    freegrp(cg);
     return -1;
   }
+  // ここから np->lock held
 
-  // Copy user memory from parent to child.
-  if(uvmcopy(p->pagetable, np->pagetable, p->sz) < 0){
-    freeproc(np);
+  // 子のgrpを設定
+  np->grp = cg;
+
+  // 子grpのpagetableを作る
+  cg->pagetable = proc_pagetable(np);
+  if(cg->pagetable == 0){
     release(&np->lock);
+    freegrp(cg);
     return -1;
   }
-  np->sz = p->sz;
 
-  // copy saved user registers.
+  // 親のアドレス空間をコピー
+  acquire(&pg->lock);
+  uint64 psz = pg->sz;
+  pagetable_t ppt = pg->pagetable;
+  release(&pg->lock);
+
+  if(uvmcopy(ppt, cg->pagetable, psz) < 0){
+    // 子のpagetable等を解放
+    proc_freepagetable(cg->pagetable, 0 /*暫定*/);
+    cg->pagetable = 0;
+    release(&np->lock);
+    freegrp(cg);
+    return -1;
+  }
+
+  // 子grpの基本情報
+  acquire(&cg->lock);
+  cg->sz = psz;
+  cg->parent = pg;
+  cg->state = GRP_ALIVE;
+  cg->xstate = 0;
+  cg->nthreads = 1;
+  cg->refcnt = 1;
+
+  // ★tid採番（grp内で一意）
+  cg->nexttid = 1;
+  cg->tfmask |= (1 << 0);   // slot0(TRAPFRAME) 使用中
+
+  release(&cg->lock);
+
+  // trapframeコピー（子は戻り値0）
   *(np->trapframe) = *(p->trapframe);
-
-  // Cause fork to return 0 in the child.
   np->trapframe->a0 = 0;
 
-  // increment reference counts on open file descriptors.
-  for(i = 0; i < NOFILE; i++)
-    if(p->ofile[i])
-      np->ofile[i] = filedup(p->ofile[i]);
-  np->cwd = idup(p->cwd);
+  // ★子の最初のスレッドは tid=0
+  np->tid = 0;
 
-  safestrcpy(np->name, p->name, sizeof(p->name));
+  // ファイルとcwdコピー（ロックを丁寧に）
+  acquire(&pg->lock);
+  acquire(&cg->lock);
+  for(i = 0; i < NOFILE; i++){
+    if(pg->ofile[i])
+      cg->ofile[i] = filedup(pg->ofile[i]);
+  }
+  cg->cwd = idup(pg->cwd);
+  release(&cg->lock);
+  release(&pg->lock);
 
-  pid = np->pid;
+  pid = cg->pid;
 
-  release(&np->lock);
-
-  acquire(&wait_lock);
-  np->parent = p;
-  release(&wait_lock);
-
-  acquire(&np->lock);
+  // スケジューリングへ
   np->state = RUNNABLE;
   release(&np->lock);
 
   return pid;
 }
 
-// Pass p's abandoned children to init.
-// Caller must hold wait_lock.
-void
+// Give up on passing orphaned children to init.
+static void
 reparent(struct proc *p)
 {
-  struct proc *pp;
+  struct pgroup *pg = p->grp;
 
-  for(pp = proc; pp < &proc[NPROC]; pp++){
-    if(pp->parent == p){
-      pp->parent = initproc;
-      wakeup(initproc);
+  for(struct proc *pp = proc; pp < &proc[NPROC]; pp++){
+    // ppが生きているかどうかは元コードに合わせて条件を入れる
+    if(pp->state != UNUSED && pp->grp && pp->grp->parent == pg){
+      pp->grp->parent = initproc->grp;
+      wakeup(initproc->grp); // waitがparent grpでsleepするなら
     }
   }
 }
 
-// Exit the current process.  Does not return.
-// An exited process remains in the zombie state
-// until its parent calls wait().
 void
 exit(int status)
 {
   struct proc *p = myproc();
+  struct pgroup *g = p->grp;
 
-  if(p == initproc)
-    panic("init exiting");
+  // grp を ZOMBIE化
+  acquire(&g->lock);
+  g->xstate = status;
+  g->state = GRP_ZOMBIE;
+  release(&g->lock);
 
-  // Close all open files.
-  for(int fd = 0; fd < NOFILE; fd++){
-    if(p->ofile[fd]){
-      struct file *f = p->ofile[fd];
-      fileclose(f);
-      p->ofile[fd] = 0;
+  // 同一grpの他スレッドに killed を立てて起こす
+  for(struct proc *q = proc; q < &proc[NPROC]; q++){
+    if(q == p) continue;
+    acquire(&q->lock);
+    if(q->state != UNUSED && q->grp == g){
+      q->killed = 1;
+      if(q->state == SLEEPING)
+        q->state = RUNNABLE;
     }
+    release(&q->lock);
   }
 
-  begin_op();
-  iput(p->cwd);
-  end_op();
-  p->cwd = 0;
-
-  acquire(&wait_lock);
-
-  // Give any children to init.
   reparent(p);
 
-  // Parent might be sleeping in wait().
-  wakeup(p->parent);
-  
-  acquire(&p->lock);
+  // 親grpを起こす（waitが親grpをchanにしてsleepする設計）
+  // parentが無い場合（init）もある
+  acquire(&g->lock);
+  struct pgroup *parent = g->parent;
+  release(&g->lock);
+  if(parent)
+    wakeup(parent);
 
-  p->xstate = status;
+  // 自分自身のprocをZOMBIEへ（thread joinとは別。プロセス終了なので一括回収の対象）
+  acquire(&p->lock);
   p->state = ZOMBIE;
 
-  release(&wait_lock);
-
-  // Jump into the scheduler, never to return.
   sched();
   panic("zombie exit");
 }
 
-// Wait for a child process to exit and return its pid.
-// Return -1 if this process has no children.
 int
 wait(uint64 addr)
 {
-  struct proc *pp;
-  int havekids, pid;
   struct proc *p = myproc();
-
-  acquire(&wait_lock);
+  struct pgroup *pg = p->grp;
 
   for(;;){
-    // Scan through table looking for exited children.
-    havekids = 0;
-    for(pp = proc; pp < &proc[NPROC]; pp++){
-      if(pp->parent == p){
-        // make sure the child isn't still in exit() or swtch().
-        acquire(&pp->lock);
+    int havekids = 0;
 
+    acquire(&gtable.lock);
+    for(int i = 0; i < NGROUP; i++){
+      struct pgroup *cg = &gtable.grp[i];
+      // cg自体のlockは cg->lock
+      acquire(&cg->lock);
+
+      if(cg->state != GRP_UNUSED && cg->parent == pg){
         havekids = 1;
-        if(pp->state == ZOMBIE){
-          // Found one.
-          pid = pp->pid;
-          if(addr != 0 && copyout(p->pagetable, addr, (char *)&pp->xstate,
-                                  sizeof(pp->xstate)) < 0) {
-            release(&pp->lock);
-            release(&wait_lock);
-            return -1;
+        if(cg->state == GRP_ZOMBIE){
+          int pid = cg->pid;
+          int st = cg->xstate;
+
+          // 子grpに属するproc（スレッド）を全部回収
+          // ※ 本来は「全部ZOMBIEになっている」ことを期待するが、念のため掃除
+          for(struct proc *q = proc; q < &proc[NPROC]; q++){
+            acquire(&q->lock);
+            if(q->state != UNUSED && q->grp == cg){
+              // ここでは強制的に解放する（exit(E1)の一括回収経路）
+              // freeproc(q) 相当の処理（kstack/trapframe解放、q->state=UNUSED等）
+              // ※あなたのfreeproc実装に合わせて呼んでください
+              freeproc(q);
+            }
+            release(&q->lock);
           }
-          freeproc(pp);
-          release(&pp->lock);
-          release(&wait_lock);
+
+          release(&cg->lock);
+          release(&gtable.lock);
+
+          if(addr != 0 && copyout(pg->pagetable, addr, (char*)&st, sizeof(st)) < 0)
+            return -1;
+
+          // grp資源を解放して unusedへ
+          freegrp(cg);
+
           return pid;
         }
-        release(&pp->lock);
       }
+
+      release(&cg->lock);
     }
 
-    // No point waiting if we don't have any children.
-    if(!havekids || killed(p)){
-      release(&wait_lock);
+    if(!havekids){
+      release(&gtable.lock);
       return -1;
     }
-    
-    // Wait for a child to exit.
-    sleep(p, &wait_lock);  //DOC: wait-sleep
+
+    // 子のexitで wakeup(parentgrp) されるのを待つ
+    sleep(pg, &gtable.lock);
+    // sleep は gtable.lock を解放し、起床後に再取得する流儀のはず
+    // sleepから戻ったらロック解放済みなのでループへ
+    release(&gtable.lock);
   }
 }
 
@@ -493,10 +671,19 @@ sched(void)
   int intena;
   struct proc *p = myproc();
 
-  if(!holding(&p->lock))
+  if(!holding(&p->lock)) {
+    uint64 ra = (uint64)__builtin_return_address(0);
+    printf("panic: sched p->lock cpu=%d ra=%p p=%p state=%d noff=%d\n",
+           cpuid(), (void*)ra, p, p ? p->state : -1, mycpu()->noff);
     panic("sched p->lock");
-  if(mycpu()->noff != 1)
+  }
+
+  if(mycpu()->noff != 1) {
+    uint64 ra = (uint64)__builtin_return_address(0);
+    printf("panic: sched locks cpu=%d ra=%p noff=%d state=%d\n",
+          cpuid(), (void*)ra, mycpu()->noff, p ? p->state : -1);
     panic("sched locks");
+  }
   if(p->state == RUNNING)
     panic("sched running");
   if(intr_get())
@@ -548,27 +735,30 @@ void
 sleep(void *chan, struct spinlock *lk)
 {
   struct proc *p = myproc();
-  
-  // Must acquire p->lock in order to
-  // change p->state and then call sched.
-  // Once we hold p->lock, we can be
-  // guaranteed that we won't miss any wakeup
-  // (wakeup locks p->lock),
-  // so it's okay to release lk.
 
-  acquire(&p->lock);  //DOC: sleeplock1
+  // 呼び出し側は lk を保持して sleep を呼ぶはず
+  // (release(lk) 自体は holding(lk) を確認するので、ここでは noff を見る)
+  acquire(&p->lock);
+
+  // lk を保持していたなら、ここで noff は「2」になるはず
+  //   1: 呼び出し側が lk を持っている分
+  //   +1: 今 acquire(&p->lock) した分
+  if(mycpu()->noff != 2)
+    panic("sleep: noff!=2 (lk not held or extra locks)");
+
   release(lk);
 
-  // Go to sleep.
+  // lk を放したので、ここで noff は「1」になるはず（p->lock だけ）
+  if(mycpu()->noff != 1)
+    panic("sleep: noff!=1 (lk not released?)");
+
   p->chan = chan;
   p->state = SLEEPING;
 
   sched();
 
-  // Tidy up.
   p->chan = 0;
 
-  // Reacquire original lock.
   release(&p->lock);
   acquire(lk);
 }
@@ -591,28 +781,38 @@ wakeup(void *chan)
   }
 }
 
-// Kill the process with the given pid.
-// The victim won't exit until it tries to return
-// to user space (see usertrap() in trap.c).
 int
 kill(int pid)
 {
-  struct proc *p;
+  // pid一致のgrpを探す
+  struct pgroup *g = 0;
 
-  for(p = proc; p < &proc[NPROC]; p++){
+  acquire(&gtable.lock);
+  for(int i = 0; i < NGROUP; i++){
+    acquire(&gtable.grp[i].lock);
+    if(gtable.grp[i].state != GRP_UNUSED && gtable.grp[i].pid == pid){
+      g = &gtable.grp[i];
+      release(&gtable.grp[i].lock);
+      break;
+    }
+    release(&gtable.grp[i].lock);
+  }
+  release(&gtable.lock);
+
+  if(g == 0)
+    return -1;
+
+  // grp内の全スレッドに killed
+  for(struct proc *p = proc; p < &proc[NPROC]; p++){
     acquire(&p->lock);
-    if(p->pid == pid){
+    if(p->state != UNUSED && p->grp == g){
       p->killed = 1;
-      if(p->state == SLEEPING){
-        // Wake process from sleep().
+      if(p->state == SLEEPING)
         p->state = RUNNABLE;
-      }
-      release(&p->lock);
-      return 0;
     }
     release(&p->lock);
   }
-  return -1;
+  return 0;
 }
 
 void
@@ -642,7 +842,7 @@ either_copyout(int user_dst, uint64 dst, void *src, uint64 len)
 {
   struct proc *p = myproc();
   if(user_dst){
-    return copyout(p->pagetable, dst, src, len);
+    return copyout(p->grp->pagetable, dst, src, len);
   } else {
     memmove((char *)dst, src, len);
     return 0;
@@ -657,7 +857,7 @@ either_copyin(void *dst, int user_src, uint64 src, uint64 len)
 {
   struct proc *p = myproc();
   if(user_src){
-    return copyin(p->pagetable, dst, src, len);
+    return copyin(p->grp->pagetable, dst, src, len);
   } else {
     memmove(dst, (char*)src, len);
     return 0;
@@ -689,7 +889,208 @@ procdump(void)
       state = states[p->state];
     else
       state = "???";
-    printf("%d %s %s", p->pid, state, p->name);
+    printf("%d %s %s", p->grp->pid, state, p->grp->name);
     printf("\n");
+  }
+}
+
+int
+thread_create(int *utid, void (*start)(void*), void *arg)
+{
+  struct proc *p = myproc();
+  struct pgroup *g = p->grp;
+
+  struct proc *np = allocproc();
+  if(np == 0)
+    return -1;  // allocprocはlock heldで返すが、0なら何もなし
+
+  // ここから np->lock held
+
+  np->grp = g;
+  np->tid = g->nexttid++;
+
+  // ---- trapframe VA slot を確保して pagetable にマップ ----
+  int slot = -1;
+  uint64 tfva = 0;
+
+  acquire(&g->lock);
+
+  if(g->state != GRP_ALIVE){
+    release(&g->lock);
+    release(&np->lock);
+    return -1;
+  }
+
+  // slot0 は初期スレッド(TRAPFRAME)用なので、1.. を探す
+  for(int i = 1; i < MAXTHREAD; i++){
+    if((g->tfmask & (1 << i)) == 0){
+      g->tfmask |= (1 << i);
+      slot = i;
+      break;
+    }
+  }
+  if(slot < 0){
+    release(&g->lock);
+    release(&np->lock);
+    return -1;
+  }
+
+  tfva = TRAPFRAME - (uint64)slot * PGSIZE;
+
+  if(mappages(g->pagetable, tfva, PGSIZE, (uint64)np->trapframe, PTE_R | PTE_W) < 0){
+    g->tfmask &= ~(1 << slot);
+    release(&g->lock);
+    release(&np->lock);
+    return -1;
+  }
+
+  // スレッド数
+  g->nthreads++;
+  g->refcnt++;
+
+  // ---- ユーザスタック確保（簡易：sz末尾に1ページ追加）----
+  uint64 oldsz = g->sz;
+  uint64 newsz = uvmalloc(g->pagetable, oldsz, oldsz + PGSIZE, PTE_W);
+  if(newsz == 0){
+    uvmunmap(g->pagetable, tfva, 1, 0);
+    g->tfmask &= ~(1 << slot);
+    g->nthreads--;
+    g->refcnt--;
+    release(&g->lock);
+    release(&np->lock);
+    return -1;
+  }
+  g->sz = newsz;
+  uint64 stack_top = oldsz + PGSIZE;
+
+  release(&g->lock);
+
+  np->tfva = tfva;
+
+  // trapframe初期化
+  *(np->trapframe) = *(p->trapframe);
+  np->trapframe->epc = (uint64)start;
+  np->trapframe->a0  = (uint64)arg;
+  np->trapframe->sp  = stack_top;
+
+  if(copyout(g->pagetable, (uint64)utid, (char*)&np->tid, sizeof(np->tid)) < 0){
+    // 失敗時は最小限の巻き戻し
+    acquire(&g->lock);
+    uvmunmap(g->pagetable, np->tfva, 1, 0);
+    int s = (int)((TRAPFRAME - np->tfva) / PGSIZE);
+    if(1 <= s && s < MAXTHREAD) g->tfmask &= ~(1 << s);
+    g->nthreads--;
+    g->refcnt--;
+    release(&g->lock);
+
+    release(&np->lock);
+    return -1;
+  }
+
+  np->state = RUNNABLE;
+  release(&np->lock);
+  return 0;
+}
+
+void
+thread_exit(int status)
+{
+  struct proc *p = myproc();
+
+  // まずZOMBIE化（p->lock下）
+  acquire(&p->lock);
+  p->tstatus = status;
+  p->state = ZOMBIE;
+  release(&p->lock);
+
+  // ★join待ちをまとめて起こす（chanは &join_lock に統一）
+  acquire(&join_lock);
+  wakeup(&join_lock);
+  release(&join_lock);
+
+  // sched は p->lock held 必須
+  acquire(&p->lock);
+  sched();
+  panic("thread_exit");
+}
+
+int
+thread_join(int tid, int *ustatus)
+{
+  struct proc *cur = myproc();
+  struct pgroup *g = cur->grp;
+
+  // 自分自身を join しようとするのは拒否（保険）
+  if(tid == cur->tid)
+    return -1;
+
+  acquire(&join_lock);
+  for(;;){
+    struct proc *t = 0;
+
+    // 同一grp内で tid を探す（自分は除外）
+    for(struct proc *p = proc; p < &proc[NPROC]; p++){
+      acquire(&p->lock);
+
+      if(p == cur){
+        release(&p->lock);
+        continue;
+      }
+
+      if(p->state != UNUSED && p->grp == g && p->tid == tid){
+        t = p;       // t->lock held
+        break;
+      }
+      release(&p->lock);
+    }
+
+    if(t == 0){
+      release(&join_lock);
+      return -1;
+    }
+
+    if(t->joined){
+      release(&t->lock);
+      release(&join_lock);
+      return -1;
+    }
+
+    if(t->state == ZOMBIE){
+      int st = t->tstatus;
+      t->joined = 1;
+      uint64 tfva = t->tfva;
+
+      // ここで t->lock は持っているが、以降 t を触るのを最小化するため一旦放す
+      release(&t->lock);
+
+      // status をユーザへ
+      if(copyout(g->pagetable, (uint64)ustatus, (char*)&st, sizeof(st)) < 0){
+        release(&join_lock);
+        return -1;
+      }
+
+      // trapframe mapping を外す＆slot解放（grp資源）
+      acquire(&g->lock);
+      uvmunmap(g->pagetable, tfva, 1, 0);
+      int slot = (int)((TRAPFRAME - tfva) / PGSIZE);
+      if(1 <= slot && slot < MAXTHREAD)
+        g->tfmask &= ~(1 << slot);
+      g->nthreads--;
+      g->refcnt--;
+      release(&g->lock);
+
+      // ★ここが修正Bの本体：t を直接回収（proc配列を再走査しない）
+      acquire(&t->lock);
+      freeproc(t);
+      release(&t->lock);
+
+      release(&join_lock);
+      return 0;
+    }
+
+    // まだ生きてる：まとめて起床されるまで待つ
+    release(&t->lock);
+    sleep(&join_lock, &join_lock);
+    // 戻ったら join_lock は再取得されている
   }
 }

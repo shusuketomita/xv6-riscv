@@ -22,8 +22,11 @@ void
 acquire(struct spinlock *lk)
 {
   push_off(); // disable interrupts to avoid deadlock.
-  if(holding(lk))
-    panic("acquire");
+  if(holding(lk)) {
+  uint64 ra = (uint64)__builtin_return_address(0);
+  printf("panic: acquire lock=%s cpu=%d ra=%p\n", lk->name, cpuid(), (void*)ra);
+  panic("acquire");
+}
 
   // On RISC-V, sync_lock_test_and_set turns into an atomic swap:
   //   a5 = 1

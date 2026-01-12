@@ -53,6 +53,9 @@ exec(char *path, char **argv)
   pagetable_t pagetable = 0, oldpagetable;
   struct proc *p = myproc();
 
+  if(p->grp->nthreads != 1)
+    return -1;
+
   begin_op();
 
   if((ip = namei(path)) == 0){
@@ -129,7 +132,7 @@ sort_phdr_by_vaddr(phdrs, nph);
   ip = 0;
 
   p = myproc();
-  uint64 oldsz = p->sz;
+  uint64 oldsz = p->grp->sz;
 
   // Allocate some pages at the next page boundary.
   // Make the first inaccessible as a stack guard.
@@ -174,12 +177,12 @@ sort_phdr_by_vaddr(phdrs, nph);
   for(last=s=path; *s; s++)
     if(*s == '/')
       last = s+1;
-  safestrcpy(p->name, last, sizeof(p->name));
+  safestrcpy(p->grp->name, last, sizeof(p->grp->name));
     
   // Commit to the user image.
-  oldpagetable = p->pagetable;
-  p->pagetable = pagetable;
-  p->sz = sz;
+  oldpagetable = p->grp->pagetable;
+  p->grp->pagetable = pagetable;
+  p->grp->sz = sz;
   p->trapframe->epc = elf.entry+entropy;  // initial program counter = main
   p->trapframe->sp = sp; // initial stack pointer
   proc_freepagetable(oldpagetable, oldsz);

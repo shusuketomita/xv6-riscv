@@ -18,7 +18,7 @@ sys_exit(void)
 uint64
 sys_getpid(void)
 {
-  return myproc()->pid;
+  return myproc()->grp->pid;
 }
 
 uint64
@@ -38,13 +38,33 @@ sys_wait(void)
 uint64
 sys_sbrk(void)
 {
-  uint64 addr;
   int n;
-
   argint(0, &n);
-  addr = myproc()->sz;
-  if(growproc(n) < 0)
-    return -1;
+
+  struct proc *p = myproc();
+  struct pgroup *g = p->grp;
+
+  uint64 addr;
+
+  acquire(&g->lock);
+  addr = g->sz;
+
+  if(n > 0){
+    if(g->sz + n > TRAPFRAME){
+      release(&g->lock);
+      return (uint64)-1;
+    }
+    uint64 newsz = uvmalloc(g->pagetable, g->sz, g->sz + n, PTE_W);
+    if(newsz == 0){
+      release(&g->lock);
+      return (uint64)-1;
+    }
+    g->sz = newsz;
+  } else if(n < 0){
+    g->sz = uvmdealloc(g->pagetable, g->sz, g->sz + n);
+  }
+
+  release(&g->lock);
   return addr;
 }
 
@@ -90,4 +110,40 @@ sys_uptime(void)
   xticks = ticks;
   release(&tickslock);
   return xticks;
+}
+
+int thread_create(int *utid, void (*start)(void*), void *arg);
+void thread_exit(int status);
+int thread_join(int tid, int *ustatus);
+
+uint64
+sys_thread_create(void)
+{
+  uint64 start, arg;
+  int *tid;
+
+  argaddr(0, (uint64*)&tid);
+  argaddr(1, &start);
+  argaddr(2, &arg);
+
+  return thread_create(tid, (void(*)(void*))start, (void*)arg);
+}
+
+uint64
+sys_thread_exit(void)
+{
+  int status;
+  argint(0, &status);
+  thread_exit(status);
+  return 0;
+}
+
+uint64
+sys_thread_join(void)
+{
+  int tid;
+  uint64 status;
+  argint(0, &tid);
+  argaddr(1, &status);
+  return thread_join(tid, (int*)status);
 }

@@ -19,24 +19,19 @@
 trampoline:
 .align 4
 .globl uservec
-uservec:    
-	#
-        # trap.c sets stvec to point here, so
-        # traps from user space start here,
-        # in supervisor mode, but with a
-        # user page table.
+uservec:
+        #
+        # traps from user space start here in supervisor mode,
+        # with a user page table.
         #
 
-        # save user a0 in sscratch so
-        # a0 can be used to get at TRAPFRAME.
-        csrw sscratch, a0
+        # ★sscratch には usertrapret が「このスレッドの trapframe VA」を入れている
+        # ここで a0(ユーザa0) と sscratch(tfva) を交換する
+        #   a0 <- tfva
+        #   sscratch <- user a0
+        csrrw a0, sscratch, a0
 
-        # each process has a separate p->trapframe memory area,
-        # but it's mapped to the same virtual address
-        # (TRAPFRAME) in every process's user page table.
-        li a0, TRAPFRAME
-        
-        # save the user registers in TRAPFRAME
+        # save user registers to this thread's trapframe (a0=tfva)
         sd ra, 40(a0)
         sd sp, 48(a0)
         sd gp, 56(a0)
@@ -68,50 +63,34 @@ uservec:
         sd t5, 272(a0)
         sd t6, 280(a0)
 
-	# save the user a0 in p->trapframe->a0
+        # save user a0 into trapframe->a0 (offset 112)
         csrr t0, sscratch
         sd t0, 112(a0)
 
-        # initialize kernel stack pointer, from p->trapframe->kernel_sp
-        ld sp, 8(a0)
+        # switch to kernel context using values in trapframe
+        ld sp, 8(a0)          # kernel_sp
+        ld tp, 32(a0)         # kernel_hartid
+        ld t0, 16(a0)         # kernel_trap
+        ld t1, 0(a0)          # kernel_satp
 
-        # make tp hold the current hartid, from p->trapframe->kernel_hartid
-        ld tp, 32(a0)
-
-        # load the address of usertrap(), from p->trapframe->kernel_trap
-        ld t0, 16(a0)
-
-        # fetch the kernel page table address, from p->trapframe->kernel_satp.
-        ld t1, 0(a0)
-
-        # wait for any previous memory operations to complete, so that
-        # they use the user page table.
         sfence.vma zero, zero
-
-        # install the kernel page table.
         csrw satp, t1
-
-        # flush now-stale user entries from the TLB.
         sfence.vma zero, zero
 
-        # jump to usertrap(), which does not return
         jr t0
 
 .globl userret
 userret:
-        # userret(pagetable)
-        # called by usertrapret() in trap.c to
-        # switch from kernel to user.
-        # a0: user page table, for satp.
+        # userret(pagetable) ; a0 = user satp value
 
-        # switch to the user page table.
         sfence.vma zero, zero
         csrw satp, a0
         sfence.vma zero, zero
 
-        li a0, TRAPFRAME
+        # ★このスレッドの trapframe VA を sscratch から取得
+        csrr a0, sscratch
 
-        # restore all but a0 from TRAPFRAME
+        # restore registers from this thread's trapframe
         ld ra, 40(a0)
         ld sp, 48(a0)
         ld gp, 56(a0)
@@ -143,9 +122,7 @@ userret:
         ld t5, 272(a0)
         ld t6, 280(a0)
 
-	# restore user a0
+        # restore user a0
         ld a0, 112(a0)
-        
-        # return to user mode and user pc.
-        # usertrapret() set up sstatus and sepc.
+
         sret
