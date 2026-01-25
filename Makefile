@@ -117,7 +117,7 @@ USER_CFLAGS += -fpie
 # max-page-size is not related to the depth of the paging.
 USER_LDFLAGS = -z max-page-size=4096
 USER_LDFLAGS += -pie
-
+USER_LDFLAGS += -Wl,--hash-style=sysv
 
 #########################====KERNELのビルド設定=========########################
 
@@ -136,19 +136,51 @@ tags: $(OBJS) _init
 	etags *.S *.c
 
 #########################====USER PROGRAMとファイルシステムのビルド設定=========########################
-ULIB = $U/ulib.o $U/usys.o $U/printf.o $U/umalloc.o
 
+# shared libs included in fs.img
+USHLIBS = $U/printf.so $U/libg.so
 
-_%: %.o $(ULIB)
-	$(USER_LD) $(USER_LDFLAGS) -T $U/user.ld -o $@ $^
+$U/libg.pic.o: $U/libg.c
+	$(USER_CC) $(USER_CFLAGS) -fPIC -c -o $@ $<
+
+$U/libg.so: $U/libg.pic.o
+	$(USER_CC) -nostdlib -shared -Wl,--hash-style=sysv -Wl,-soname,libg.so -o $@ $^
+	$(USER_OBJDUMP) -S $@ > $U/libg.so.asm
+	$(USER_OBJDUMP) -t $@ | sed '1,/SYMBOL TABLE/d; s/ .* / /; /^$$/d' > $U/libg.so.sym
+
+# PIC object for shared lib (built from the same printf.c)
+$U/printf.pic.o: $U/printf.c
+	$(USER_CC) $(USER_CFLAGS) -fPIC -c -o $@ $<
+
+# build shared object
+$U/printf.so: $U/printf.pic.o
+	$(USER_CC) -nostdlib -shared -Wl,--hash-style=sysv -Wl,-soname,printf.so -o $@ $^
+	$(USER_OBJDUMP) -S $@ > $U/printf.so.asm
+	$(USER_OBJDUMP) -t $@ | sed '1,/SYMBOL TABLE/d; s/ .* / /; /^$$/d' > $U/printf.so.sym
+
+ULIB = $U/ulib.o $U/usys.o $U/umalloc.o
+
+_%: %.o $(ULIB) $(USHLIBS)
+	$(USER_CC) -nostdlib $(USER_LDFLAGS) -Wl,-T,$U/user.ld -o $@ $^ -Wl,-L,$U -Wl,-l:printf.so
 	$(USER_OBJDUMP) -S $@ > $*.asm
 	$(USER_OBJDUMP) -t $@ | sed '1,/SYMBOL TABLE/d; s/ .* / /; /^$$/d' > $*.sym
+
+$U/t_gotvar.o: $U/t_gotvar.c
+	$(USER_CC) $(USER_CFLAGS) -fpie -c -o $@ $<
+
+$U/_t_gotvar: $U/t_gotvar.o $(ULIB) $U/printf.so $U/libg.so
+	$(USER_CC) -nostdlib $(USER_LDFLAGS) -Wl,-T,$U/user.ld -o $@ \
+	  $U/t_gotvar.o $(ULIB) \
+	  -Wl,-L,$U -Wl,-l:printf.so -Wl,-l:libg.so
+	$(USER_OBJDUMP) -S $@ > $U/t_gotvar.asm
+	$(USER_OBJDUMP) -t $@ | sed '1,/SYMBOL TABLE/d; s/ .* / /; /^$$/d' > $U/t_gotvar.sym
 
 $U/usys.S : $U/usys.pl
 	perl $U/usys.pl > $U/usys.S
 
 $U/usys.o : $U/usys.S
 	$(USER_CC) $(USER_CFLAGS) -c -o $U/usys.o $U/usys.S
+
 
 # $U/_forktest: $U/forktest.o $(ULIB)
 # 	# forktest has less library code linked in - needs to be small
@@ -184,10 +216,11 @@ UPROGS=\
 	$U/_zombie\
 	$U/_tthread\
 	$U/_tblock\
-	$U/_tsbrk
+	$U/_tsbrk\
+	$U/_t_gotvar
 
-fs.img: mkfs/mkfs README $(UPROGS)
-	mkfs/mkfs fs.img README $(UPROGS)
+fs.img: mkfs/mkfs README $(UPROGS) $(USHLIBS)
+	mkfs/mkfs fs.img README $(UPROGS) $(USHLIBS)
 
 -include kernel/*.d user/*.d
 

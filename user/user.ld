@@ -3,8 +3,10 @@ ENTRY(start)
 
 PHDRS
 {
-  text PT_LOAD FLAGS(5);  /* R + X */
-  data PT_LOAD FLAGS(6);  /* R + W */
+  text    PT_LOAD    FLAGS(5);  /* R + X */
+  data    PT_LOAD    FLAGS(6);  /* R + W */
+  dynamic PT_DYNAMIC FLAGS(6);  /* R + W (or R) */
+  /* interp PT_INTERP FLAGS(4); */  /* R only: 必要なら */
 }
 
 SECTIONS
@@ -34,6 +36,14 @@ SECTIONS
     . = ALIGN(16);
     *(.data .data.*)
   } :data
+
+  /* ★ここが重要：.dynamic を :data と :dynamic の両方に紐付ける */
+  .dynamic : {
+    *(.dynamic)
+  } :data :dynamic
+
+  .got : { *(.got .got.*) } :data
+  .got.plt : { *(.got.plt) } :data
 
   .bss : {
     . = ALIGN(16);
