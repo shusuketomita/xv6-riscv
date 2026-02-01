@@ -147,3 +147,20 @@ sys_thread_join(void)
   argaddr(1, &status);
   return thread_join(tid, (int*)status);
 }
+
+uint64
+sys_setuid(void)
+{
+  int uid;
+  struct proc* p = myproc();
+
+  argint(0, &uid);
+
+  if(p->grp->euid!=0){
+    return -1;
+  }
+
+  p->grp->uid = uid;
+  p->grp->euid = uid;
+  return 0;  
+}

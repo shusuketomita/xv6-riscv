@@ -103,6 +103,8 @@ allocgrp(void)
       g->cwd = 0;
       g->nthreads = 0;
       g->refcnt = 1;
+      g->uid = 0;
+      g->euid = 0;
       release(&g->lock);
 
       release(&gtable.lock);
@@ -458,6 +460,8 @@ fork(void)
   cg->xstate = 0;
   cg->nthreads = 1;
   cg->refcnt = 1;
+  cg->uid = pg->uid;
+  cg->euid = pg->euid;
 
   // ★tid採番（grp内で一意）
   cg->nexttid = 1;

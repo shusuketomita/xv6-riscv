@@ -114,6 +114,8 @@ struct pgroup {
   int nexttid;   // 次に割り当てるtid（pgroup内で一意）
   int nthreads;        // alive threads (runnable/running/sleeping + maybe zombies depending policy)
   int refcnt;          // number of procs pointing to this grp (and/or other refs)
+  int uid;
+  int euid;
 };
 
 struct proc {

@@ -32,8 +32,10 @@ main(void)
     }
      printf("tst");
     if(pid == 0){
-      exec("sh", argv);
-      printf("init: exec sh failed\n");
+      // exec("sh", argv);
+      // printf("init: exec sh failed\n");
+      exec("login", argv);
+      printf("init: exec login failed\n");
       exit(1);
     }
     printf("tst");
