@@ -165,11 +165,19 @@ main(int argc, char *argv[])
 
     // while((cc = read(fd, buf, sizeof(buf))) > 0)
     // iappend(inum, buf, cc);
-     cc = read(fd, buf, sizeof(buf));
+    cc = read(fd, buf, sizeof(buf));
     if(cc > 0){
       if(is_elf(buf, cc)){
         set_mode(inum, MODE_EXEC_DEFAULT);
       }
+
+      // Make sudo setuid-root by default (Linux-like installation)
+      // NOTE: ialloc() already sets uid=0 (root) for initial image.
+      if(strcmp(shortname, "sudo") == 0){
+        // 4755 = setuid + 0755
+        set_mode(inum, MODE_EXEC_DEFAULT | MODE_SUID);
+      }
+
       iappend(inum, buf, cc);
       while((cc = read(fd, buf, sizeof(buf))) > 0)
         iappend(inum, buf, cc);
