@@ -32,6 +32,8 @@ char zeroes[BSIZE];
 uint freeinode = 1;
 uint freeblock;
 
+static int is_elf(const char* buf, int n);
+static void set_mode(uint inum, ushort mode);
 
 void balloc(int);
 void wsect(uint, void*);
@@ -82,8 +84,13 @@ main(int argc, char *argv[])
     exit(1);
   }
 
-  assert((BSIZE % sizeof(struct dinode)) == 0);
+  // assert((BSIZE % sizeof(struct dinode)) == 0);
   assert((BSIZE % sizeof(struct dirent)) == 0);
+  assert(sizeof(struct dinode) <= BSIZE);
+  if((BSIZE % sizeof(struct dinode)) != 0){
+    fprintf(stderr, "mkfs: warning: BSIZE %% dinode = %d (unused bytes per inode block)\n",
+            (int)(BSIZE % sizeof(struct dinode)));
+  }
 
   fsfd = open(argv[1], O_RDWR|O_CREAT|O_TRUNC, 0666);
   if(fsfd < 0)
@@ -156,8 +163,17 @@ main(int argc, char *argv[])
     strncpy(de.name, shortname, DIRSIZ);
     iappend(rootino, &de, sizeof(de));
 
-    while((cc = read(fd, buf, sizeof(buf))) > 0)
+    // while((cc = read(fd, buf, sizeof(buf))) > 0)
+    // iappend(inum, buf, cc);
+     cc = read(fd, buf, sizeof(buf));
+    if(cc > 0){
+      if(is_elf(buf, cc)){
+        set_mode(inum, MODE_EXEC_DEFAULT);
+      }
       iappend(inum, buf, cc);
+      while((cc = read(fd, buf, sizeof(buf))) > 0)
+        iappend(inum, buf, cc);
+    }
 
     close(fd);
   }
@@ -229,6 +245,12 @@ ialloc(ushort type)
   din.type = xshort(type);
   din.nlink = xshort(1);
   din.size = xint(0);
+  din.uid = xshort(0);
+  if(type==T_DIR){
+    din.mode = xshort(MODE_DIR_DEFAULT);
+  }else{
+    din.mode = xshort(MODE_FILE_DEFAULT);
+  }
   winode(inum, &din);
   return inum;
 }
@@ -300,4 +322,24 @@ die(const char *s)
 {
   perror(s);
   exit(1);
+}
+
+static int
+is_elf(const char *buf, int n)
+{
+  if(n < 4)
+    return 0;
+  return ((unsigned char)buf[0] == 0x7f &&
+          buf[1] == 'E' &&
+          buf[2] == 'L' &&
+          buf[3] == 'F');
+}
+
+static void
+set_mode(uint inum, ushort mode)
+{
+  struct dinode din;
+  rinode(inum, &din);
+  din.mode = xshort(mode);
+  winode(inum, &din);
 }

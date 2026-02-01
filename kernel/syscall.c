@@ -105,6 +105,10 @@ extern uint64 sys_thread_create(void);
 extern uint64 sys_thread_exit(void);
 extern uint64 sys_thread_join(void);
 extern uint64 sys_setuid(void);
+extern uint64 sys_getuid(void);
+extern uint64 sys_geteuid(void);
+extern uint64 sys_chmod(void);
+
 
 // An array mapping syscall numbers from syscall.h
 // to the function that handles the system call.
@@ -134,6 +138,9 @@ static uint64 (*syscalls[])(void) = {
 [SYS_thread_exit]   sys_thread_exit,
 [SYS_thread_join]   sys_thread_join,
 [SYS_setuid]  sys_setuid,
+[SYS_getuid]  sys_getuid,
+[SYS_geteuid] sys_geteuid,
+[SYS_chmod]   sys_chmod,
 };
 
 void

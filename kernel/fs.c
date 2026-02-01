@@ -236,6 +236,8 @@ iupdate(struct inode *ip)
   dip->nlink = ip->nlink;
   dip->size = ip->size;
   memmove(dip->addrs, ip->addrs, sizeof(ip->addrs));
+  dip->uid = ip->uid;
+  dip->mode = ip->mode;
   log_write(bp);
   brelse(bp);
 }
@@ -309,6 +311,8 @@ ilock(struct inode *ip)
     ip->nlink = dip->nlink;
     ip->size = dip->size;
     memmove(ip->addrs, dip->addrs, sizeof(ip->addrs));
+    ip->uid = dip->uid;
+    ip->mode = dip->mode;
     brelse(bp);
     ip->valid = 1;
     if(ip->type == 0)
@@ -462,6 +466,8 @@ stati(struct inode *ip, struct stat *st)
   st->type = ip->type;
   st->nlink = ip->nlink;
   st->size = ip->size;
+  st->uid = ip->uid;
+  st->mode = ip->mode;
 }
 
 // Read data from inode.
@@ -694,4 +700,26 @@ struct inode*
 nameiparent(char *path, char *name)
 {
   return namex(path, 1, name);
+}
+
+int iaccess(struct inode *ip, int mask)
+{
+  struct proc *p = myproc();
+
+  // root bypass (minimal)
+  if(p->grp->euid == 0)
+    return 0;
+
+  ushort m = ip->mode;
+  int ok = 1;
+  if(p->grp->euid == ip->uid){
+    if(mask & R_OK) ok &= !!(m & MODE_IRUSR);
+    if(mask & W_OK) ok &= !!(m & MODE_IWUSR);
+    if(mask & X_OK) ok &= !!(m & MODE_IXUSR);
+  } else {
+    if(mask & R_OK) ok &= !!(m & MODE_IROTH);
+    if(mask & W_OK) ok &= !!(m & MODE_IWOTH);
+    if(mask & X_OK) ok &= !!(m & MODE_IXOTH);
+  }
+  return ok ? 0 : -1;
 }

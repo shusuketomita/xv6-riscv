@@ -207,6 +207,9 @@ UPROGS=\
 	$U/_ln\
 	$U/_ls\
 	$U/_login\
+	$U/_chmod\
+	$U/_id\
+	$U/_sudo\
 	$U/_mkdir\
 	$U/_rm\
 	$U/_sh\

@@ -24,3 +24,6 @@
 #define SYS_thread_exit    23
 #define SYS_thread_join    24
 #define SYS_setuid        25
+#define SYS_getuid        26
+#define SYS_geteuid       27
+#define SYS_chmod         28

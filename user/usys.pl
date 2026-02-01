@@ -40,3 +40,6 @@ entry("thread_create");
 entry("thread_exit");
 entry("thread_join");
 entry("setuid");
+entry("getuid");
+entry("geteuid");
+entry("chmod");

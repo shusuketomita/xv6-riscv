@@ -1,6 +1,21 @@
 // On-disk file system format.
 // Both the kernel and user programs use this header file.
 
+#define MODE_SUID  0x0800
+#define MODE_IRUSR 0x0100
+#define MODE_IWUSR 0x0080
+#define MODE_IXUSR 0x0040
+#define MODE_IROTH 0x0004
+#define MODE_IWOTH 0x0002
+#define MODE_IXOTH 0x0001
+
+#define MODE_DIR_DEFAULT  (MODE_IRUSR|MODE_IWUSR|MODE_IXUSR|MODE_IROTH|MODE_IXOTH) // 0755
+#define MODE_FILE_DEFAULT (MODE_IRUSR|MODE_IWUSR|MODE_IROTH)                       // 0644
+#define MODE_EXEC_DEFAULT (MODE_DIR_DEFAULT)                                       // 0755
+
+#define R_OK 4
+#define W_OK 2
+#define X_OK 1
 
 #define ROOTINO  1   // root i-number
 #define BSIZE 1024  // block size
@@ -36,6 +51,8 @@ struct dinode {
   short nlink;          // Number of links to inode in file system
   uint size;            // Size of file (bytes)
   uint addrs[NDIRECT+1];   // Data block addresses
+  ushort uid;           // Owner uid
+  ushort mode;          // Permission bits + setuid
 };
 
 // Inodes per block.

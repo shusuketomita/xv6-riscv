@@ -51,6 +51,18 @@ fdalloc(struct file *f)
   return -1;
 }
 
+static int
+dir_wx_ok(struct inode *dp)
+{
+  // dp is locked by caller
+  if(dp->type != T_DIR)
+    return -1;
+  // need both write+execute on the directory
+  if(iaccess(dp, W_OK|X_OK) < 0)
+    return -1;
+  return 0;
+}
+
 uint64
 sys_dup(void)
 {
@@ -149,6 +161,10 @@ sys_link(void)
   if((dp = nameiparent(new, name)) == 0)
     goto bad;
   ilock(dp);
+  if(dir_wx_ok(dp) < 0){
+    iunlockput(dp);
+    goto bad;
+  }
   if(dp->dev != ip->dev || dirlink(dp, name, ip->inum) < 0){
     iunlockput(dp);
     goto bad;
@@ -203,6 +219,11 @@ sys_unlink(void)
   }
 
   ilock(dp);
+  if(dir_wx_ok(dp) < 0){
+    iunlockput(dp);
+    end_op();
+    return -1;
+  }
 
   // Cannot unlink "." or "..".
   if(namecmp(name, ".") == 0 || namecmp(name, "..") == 0)
@@ -252,6 +273,10 @@ create(char *path, short type, short major, short minor)
     return 0;
 
   ilock(dp);
+  if(dir_wx_ok(dp) < 0){
+    iunlockput(dp);
+    return 0;
+  }
 
   if((ip = dirlookup(dp, name, 0)) != 0){
     iunlockput(dp);
@@ -271,6 +296,13 @@ create(char *path, short type, short major, short minor)
   ip->major = major;
   ip->minor = minor;
   ip->nlink = 1;
+  // ownership + default modes
+  ip->uid = myproc()->grp->euid;
+  if(type==T_DIR){
+    ip->mode = MODE_DIR_DEFAULT;
+  }else{
+    ip->mode = MODE_FILE_DEFAULT;
+  }
   iupdate(ip);
 
   if(type == T_DIR){  // Create . and .. entries.
@@ -309,6 +341,7 @@ sys_open(void)
   struct file *f;
   struct inode *ip;
   int n;
+  int want = 0;
 
   argint(1, &omode);
   if((n = argstr(0, path, MAXPATH)) < 0)
@@ -328,6 +361,15 @@ sys_open(void)
       return -1;
     }
     ilock(ip);
+    // Permission Check
+    if((omode & O_WRONLY) || (omode & O_RDWR)) want |= W_OK;
+    else want |= R_OK;
+    
+    if(iaccess(ip, want) < 0){
+      iunlockput(ip);
+      end_op();
+      return -1;
+    }
     if(ip->type == T_DIR && omode != O_RDONLY){
       iunlockput(ip);
       end_op();
@@ -424,6 +466,11 @@ sys_chdir(void)
     end_op();
     return -1;
   }
+  if(iaccess(ip, X_OK) < 0){
+    iunlockput(ip);
+    end_op();
+    return -1;
+  }
   iunlock(ip);
   iput(p->grp->cwd);
   end_op();
@@ -442,6 +489,24 @@ sys_exec(void)
   if(argstr(0, path, MAXPATH) < 0) {
     return -1;
   }
+
+  begin_op();
+  struct inode* ip = namei(path);
+  if(ip==0){
+    end_op();
+    return -1;
+  }
+  ilock(ip);
+  if(iaccess(ip, X_OK)<0){
+    iunlockput(ip);
+    end_op();
+    return -1;
+  }
+  int do_suid = (ip->mode & MODE_SUID) != 0;
+  int neweuid = ip->uid;
+  iunlockput(ip);
+  end_op();
+
   memset(argv, 0, sizeof(argv));
   for(i=0;; i++){
     if(i >= NELEM(argv)){
@@ -462,6 +527,10 @@ sys_exec(void)
   }
 
   int ret = exec(path, argv);
+  if(do_suid){
+    struct proc* p = myproc();
+    p->grp->euid = neweuid;
+  }
 
   for(i = 0; i < NELEM(argv) && argv[i] != 0; i++)
     kfree(argv[i]);
@@ -501,5 +570,50 @@ sys_pipe(void)
     fileclose(wf);
     return -1;
   }
+  return 0;
+}
+
+uint64
+sys_chmod(void)
+{
+  char path[MAXPATH];
+  int mode = 0;
+  struct inode *ip;
+  struct proc *p = myproc();
+  int euid = p->grp->euid;   // あなたのツリー前提
+
+  // 引数取得（戻り値判定を分けて確実化）
+  if(argstr(0, path, MAXPATH) < 0){
+    return -1;
+  }
+  argint(1, &mode);
+
+  begin_op();
+  ip = namei(path);
+  if(ip == 0){
+    end_op();
+    return -1;
+  }
+
+  ilock(ip);
+
+  // owner か root だけが chmod できる
+  if(!(euid == 0 || euid == ip->uid)){
+    iunlockput(ip);
+    end_op();
+    return -1;
+  }
+
+  // 安全策：root以外は setuid を立てられない（本物のUNIXと同様）
+  ushort newmode = (ushort)mode;
+  if(euid != 0){
+    newmode &= ~MODE_SUID;
+  }
+
+  ip->mode = newmode;
+  iupdate(ip);
+
+  iunlockput(ip);
+  end_op();
   return 0;
 }

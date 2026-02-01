@@ -23,6 +23,9 @@ char* sbrk(int);
 int sleep(int);
 int uptime(void);
 int setuid(int);
+int getuid(void);
+int geteuid(void);
+int chmod(const char*, int);
 
 // ulib.c
 int stat(const char*, struct stat*);

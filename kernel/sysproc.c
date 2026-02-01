@@ -164,3 +164,16 @@ sys_setuid(void)
   p->grp->euid = uid;
   return 0;  
 }
+
+uint64
+sys_getuid(void)
+{
+  return myproc()->grp->uid;
+}
+
+uint64
+sys_geteuid(void)
+{
+  return myproc()->grp->euid;
+}
+

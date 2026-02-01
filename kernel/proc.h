@@ -137,3 +137,7 @@ struct proc {
   // process-shared
   struct pgroup *grp;
 };
+
+static inline int cur_euid(struct proc *p) {
+  return p->grp ? p->grp->euid : p->grp->euid;
+}
